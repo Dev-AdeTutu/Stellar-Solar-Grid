@@ -142,22 +142,26 @@ export function createMeterRouter(stellar: StellarService) {
           code: "VALIDATION_ERROR",
         });
       }
-      const pageResult = buildMeterListPage(allMeters, {
+      // Apply filters BEFORE computing the total count so X-Total-Count and
+      // pagination.total/pages reflect the filtered result set (Issue #1115).
+      const filteredMeters = filterMeters(allMeters, {
         owner,
         active,
         status,
         plan,
         expiresBeforeMs,
-      }, page, pageSize);
+      });
+      const total = filteredMeters.length;
+      const pageResult = paginateMeters(filteredMeters, page, pageSize);
 
-      res.setHeader("X-Total-Count", String(pageResult.total));
+      res.setHeader("X-Total-Count", String(total));
       res.json({
         meters: pageResult.meters,
         pagination: {
           page,
           pageSize,
-          total: pageResult.total,
-          pages: pageResult.pages,
+          total,
+          pages: Math.ceil(total / pageSize),
         },
       });
     }),
