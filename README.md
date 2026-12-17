@@ -131,6 +131,17 @@ docker compose --profile observability up --build
 - **Prometheus** scrapes the backend metrics endpoint (`GET /metrics`) every 15 seconds via `infra/prometheus.yml`, and is accessible at `http://localhost:9090`.
 - **Grafana** is preconfigured with the Prometheus datasource and is accessible at `http://localhost:3000` (default credentials: `admin` / `admin`). It features dashboard panels for MQTT messages/min, contract calls by method/status, and error rates.
 
+#### Per-meter energy consumption metrics
+
+The backend exposes a Prometheus gauge for energy consumption per meter:
+
+- `solargrid_meter_units_consumed_total{meter_id}` — cumulative energy units consumed by the given meter. It is updated on every successful `batch_update_usage` call, so it reflects the same usage the IoT Bridge reports on-chain.
+
+Two Grafana panels visualize this metric:
+
+- **Consumption by Meter (last 24h)** — a bar chart (or heatmap) breaking down consumption per `meter_id` over the last 24 hours.
+- **Fleet Consumption Rate (kWh/min)** — a time-series line showing the aggregate consumption rate across all meters, derived from the per-meter gauge.
+
 #### `/metrics` — intentionally public (closes #537)
 
 The `GET /metrics` endpoint exposes Prometheus text-format data with **no authentication**. This is by design: Prometheus's pull model requires unauthenticated HTTP GET access to scrape metrics from a target.

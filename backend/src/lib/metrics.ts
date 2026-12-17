@@ -89,6 +89,16 @@ export const rpcCircuitBreakerRejections = new Counter({
   labelNames: ["outcome"] as const, // "cached" | "rejected"
 });
 
+/**
+ * #1347 — Per-meter energy consumption, updated on each successful
+ * batch_update_usage so Grafana can chart consumption by meter over time.
+ */
+export const meterUnitsConsumed = new Gauge({
+  name: "solargrid_meter_units_consumed_total",
+  help: "Total energy units consumed per meter (updated on each successful batch_update_usage)",
+  labelNames: ["meter_id"] as const,
+});
+
 // ── Atomic Metric Increment Helpers ──────────────────────────────────────────
 // Use prom-client native atomic counter increments (counter.inc) to prevent
 // race conditions and lost increments under high concurrency (#706).
@@ -139,6 +149,11 @@ export const incrementDeadLetter = (meterId: string, count: number = 1): void =>
 /** Atomic increment for contract events processed counter */
 export const incrementContractEvent = (topic: string, count: number = 1): void => {
   contractEventsProcessed.inc({ topic }, count);
+};
+
+/** Atomic increment for per-meter energy consumption gauge */
+export const incrementMeterUnitsConsumed = (meterId: string, units: number): void => {
+  meterUnitsConsumed.inc({ meter_id: meterId }, units);
 };
 
 // ── #735: SQLite connection-pool monitoring ─────────────────────────────────
