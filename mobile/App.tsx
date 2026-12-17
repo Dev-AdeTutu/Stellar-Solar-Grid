@@ -15,6 +15,8 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import * as LocalAuthentication from "expo-local-authentication";
 import * as Notifications from "expo-notifications";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import NetInfo from "@react-native-community/netinfo";
 import { api, loadMeters, loadUsage, type MeterSummary, type UsageEvent, WEB_APP_URL } from "./src/api";
 import { hasNativePushEnabled, readSavedOwner, registerNativePush, unlockOwner, unregisterNativePush } from "./src/native";
 
@@ -31,6 +33,43 @@ const COLORS = {
 const STROOPS_PER_XLM = 10_000_000;
 const SHORT_ADDRESS = /^G[A-Z2-7]{55}$/;
 const PAYMENT_PLANS = ["Daily", "Weekly", "Monthly", "Usage"] as const;
+const QUEUE_STORAGE_KEY = "solar-grid:offline-payment-queue";
+const DUPLICATE_WINDOW_MS = 60_000;
+
+type QueuedPaymentStatus = "pending" | "confirmed" | "failed";
+
+type QueuedPayment = {
+  id: string;
+  meter_id: string;
+  amount: number;
+  plan: (typeof PAYMENT_PLANS)[number];
+  queued_at: number;
+  status: QueuedPaymentStatus;
+};
+
+async function readQueue(): Promise<QueuedPayment[]> {
+  try {
+    const raw = await AsyncStorage.getItem(QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as QueuedPayment[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeQueue(queue: QueuedPayment[]): Promise<void> {
+  await AsyncStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue));
+}
+
+function isDuplicatePayment(queue: QueuedPayment[], meterId: string, numericAmount: number): boolean {
+  const now = Date.now();
+  return queue.some((item) =>
+    item.meter_id === meterId &&
+    Number(item.amount) === numericAmount &&
+    now - item.queued_at < DUPLICATE_WINDOW_MS
+  );
+}
 
 function formatXlm(value: string | number): string {
   return `${(Number(value) / STROOPS_PER_XLM).toFixed(2)} XLM`;
@@ -61,6 +100,61 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<"energy" | "wallet">("energy");
   const [pushEnabled, setPushEnabled] = useState(false);
+  const [isOnline, setIsOnline] = useState(true);
+  const [queue, setQueue] = useState<QueuedPayment[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const syncingRef = useRef(false);
+  const queueRef = useRef<QueuedPayment[]>([]);
+
+  useEffect(() => { queueRef.current = queue; }, [queue]);
+
+  useEffect(() => {
+    readQueue().then(setQueue).catch(() => setQueue([]));
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = NetInfo.addEventListener((state) => {
+      const online = Boolean(state.isConnected) && state.isInternetReachable !== false;
+      setIsOnline(online);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const processQueue = useCallback(async () => {
+    if (syncingRef.current) return;
+    const pending = queueRef.current.filter((item) => item.status === "pending");
+    if (pending.length === 0) return;
+    syncingRef.current = true;
+    setSyncing(true);
+    try {
+      for (const item of pending) {
+        let nextStatus: QueuedPaymentStatus = "failed";
+        try {
+          await api.submitPayment({
+            meter_id: item.meter_id,
+            amount: item.amount,
+            plan: item.plan,
+          });
+          nextStatus = "confirmed";
+        } catch {
+          nextStatus = "failed";
+        }
+        const updated = queueRef.current.map((entry) =>
+          entry.id === item.id ? { ...entry, status: nextStatus } : entry
+        );
+        queueRef.current = updated;
+        setQueue(updated);
+        await writeQueue(updated);
+      }
+    } finally {
+      syncingRef.current = false;
+      setSyncing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOnline) void processQueue();
+  }, [isOnline, processQueue]);
 
   const refresh = useCallback(async (address: string) => {
     setRefreshing(true);
@@ -156,13 +250,38 @@ export default function App() {
   }
 
   async function topUp() {
-    if (!selected || !WEB_APP_URL) {
-      Alert.alert("Payment handoff unavailable", "Set EXPO_PUBLIC_WEB_APP_URL to your deployed web app.");
+    if (!selected) {
+      Alert.alert("Select a meter", "Choose a meter before topping up.");
       return;
     }
     const numericAmount = Number(amount);
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
       Alert.alert("Check the amount", "Enter an amount greater than zero.");
+      return;
+    }
+    const latestQueue = await readQueue();
+    if (isDuplicatePayment(latestQueue, selected, numericAmount)) {
+      Alert.alert("Duplicate payment", "A payment for this meter and amount was already made in the last 60 seconds.");
+      return;
+    }
+    if (!isOnline) {
+      const entry: QueuedPayment = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        meter_id: selected,
+        amount: numericAmount,
+        plan,
+        queued_at: Date.now(),
+        status: "pending",
+      };
+      const updated = [...latestQueue, entry];
+      queueRef.current = updated;
+      setQueue(updated);
+      await writeQueue(updated);
+      Alert.alert("Payment queued", "You are offline. This payment will be sent automatically when you reconnect.");
+      return;
+    }
+    if (!WEB_APP_URL) {
+      Alert.alert("Payment handoff unavailable", "Set EXPO_PUBLIC_WEB_APP_URL to your deployed web app.");
       return;
     }
     const url = `${WEB_APP_URL}/pay?meter=${encodeURIComponent(selected)}&amount=${encodeURIComponent(numericAmount)}&plan=${encodeURIComponent(plan)}`;
@@ -202,6 +321,8 @@ export default function App() {
 
   const currentMeter = meters.find((meter) => meter.meter_id === selected);
   const lowBalance = meters.filter((meter) => meter.is_low_balance).length;
+  const pendingCount = queue.filter((item) => item.status === "pending").length;
+  const failedCount = queue.filter((item) => item.status === "failed").length;
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -213,6 +334,16 @@ export default function App() {
         </View>
         {owner && <Pressable accessibilityRole="button" onPress={signOut}><Text style={styles.signOut}>Lock</Text></Pressable>}
       </View>
+
+      {(pendingCount > 0 || failedCount > 0) && (
+        <View style={styles.queueBanner}>
+          <Text style={styles.queueBannerText}>
+            {pendingCount > 0
+              ? `${pendingCount} payment${pendingCount === 1 ? "" : "s"} waiting to sync${syncing ? " · syncing…" : isOnline ? "" : " · offline"}`
+              : `${failedCount} queued payment${failedCount === 1 ? "" : "s"} failed to sync`}
+          </Text>
+        </View>
+      )}
 
       {!owner ? (
         <View style={styles.loginWrap}>
@@ -339,6 +470,8 @@ const styles = StyleSheet.create({
   loginFoot: { marginTop: 22, color: COLORS.muted, fontSize: 12, lineHeight: 18 },
   errorText: { color: COLORS.red, fontSize: 13, marginBottom: 8 },
   errorBanner: { color: COLORS.red, borderColor: "#744039", borderWidth: 1, padding: 12, borderRadius: 10, marginBottom: 14 },
+  queueBanner: { backgroundColor: "#3a2f16", borderBottomWidth: 1, borderColor: COLORS.orange, paddingHorizontal: 20, paddingVertical: 10 },
+  queueBannerText: { color: COLORS.orange, fontSize: 12, fontWeight: "700" },
   tabs: { flexDirection: "row", borderBottomWidth: 1, borderColor: COLORS.line, paddingHorizontal: 20 },
   tab: { paddingVertical: 14, paddingHorizontal: 12, marginRight: 12 },
   tabActive: { borderBottomWidth: 2, borderColor: COLORS.lime },

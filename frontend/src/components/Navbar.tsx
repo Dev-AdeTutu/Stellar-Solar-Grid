@@ -55,6 +55,7 @@ export default function Navbar() {
     const savedTheme = localStorage.getItem("theme") ?? "dark";
     setTheme(savedTheme);
     document.documentElement.setAttribute("data-theme", savedTheme);
+    document.documentElement.classList.toggle("dark", savedTheme === "dark");
   }, []);
 
   useEffect(() => {
@@ -71,6 +72,7 @@ export default function Navbar() {
     setTheme(next);
     localStorage.setItem("theme", next);
     document.documentElement.setAttribute("data-theme", next);
+    document.documentElement.classList.toggle("dark", next === "dark");
   }
 
   function closeMenu() {
@@ -123,7 +125,14 @@ export default function Navbar() {
               </option>
             ))}
           </select>
-          <button onClick={toggleTheme} className="text-xl" title={t("toggleTheme")} aria-label={t("toggleTheme")}>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="text-xl rounded-lg p-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-yellow"
+            title={t("toggleTheme")}
+            aria-label={t("toggleTheme")}
+            aria-pressed={theme === "dark"}
+          >
             {theme === "dark" ? "🌙" : "☀️"}
           </button>
           <WalletConnectButton />
@@ -147,7 +156,14 @@ export default function Navbar() {
               </option>
             ))}
           </select>
-          <button onClick={toggleTheme} className="text-xl" title={t("toggleTheme")} aria-label={t("toggleTheme")}>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="text-xl rounded-lg p-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-yellow"
+            title={t("toggleTheme")}
+            aria-label={t("toggleTheme")}
+            aria-pressed={theme === "dark"}
+          >
             {theme === "dark" ? "🌙" : "☀️"}
           </button>
           <WalletConnectButton compact />
