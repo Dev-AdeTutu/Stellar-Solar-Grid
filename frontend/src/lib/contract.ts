@@ -472,3 +472,56 @@ export async function clearCircuitOverride(
   ]);
 }
 
+// ── Prepaid bundle packages (#965) ──────────────────────────────────────────
+
+export interface PlanBundle {
+  id: string;
+  kwh_amount: bigint;
+  price: bigint;
+  discount_percent: number;
+  expiry_days: number;
+}
+
+export interface BundleBalance {
+  remaining_kwh: bigint;
+  expires_at: bigint;
+}
+
+/** List all available prepaid bundles. */
+export async function fetchBundles(): Promise<PlanBundle[]> {
+  const retval = await client.query("get_bundles", []);
+  const native = StellarSdk.scValToNative(retval) as any[];
+  if (!Array.isArray(native)) return [];
+  return native.map((b) => ({
+    id: b.id,
+    kwh_amount: BigInt(b.kwh_amount),
+    price: BigInt(b.price),
+    discount_percent: Number(b.discount_percent),
+    expiry_days: Number(b.expiry_days),
+  }));
+}
+
+/** Read a meter's remaining prepaid bundle units and expiry. */
+export async function fetchBundleBalance(meterId: string): Promise<BundleBalance> {
+  const retval = await client.query("get_bundle_balance", [
+    StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
+  ]);
+  const native = StellarSdk.scValToNative(retval) as any;
+  return {
+    remaining_kwh: BigInt(native?.remaining_kwh ?? 0),
+    expires_at: BigInt(native?.expires_at ?? 0),
+  };
+}
+
+/** Purchase a prepaid bundle for `meterId`. */
+export function purchaseBundle(
+  sourceAddress: string,
+  meterId: string,
+  bundleId: string,
+): Promise<string> {
+  return contractInvoke(sourceAddress, "purchase_bundle", [
+    StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
+    StellarSdk.nativeToScVal(bundleId, { type: "symbol" }),
+  ]);
+}
+

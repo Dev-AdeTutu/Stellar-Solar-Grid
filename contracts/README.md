@@ -601,3 +601,61 @@ Decentralized marketplace allowing solar producers to sell excess generation dir
 - **Events:**
   - `energy_listed`: `(seller, kwh_available, price_per_kwh)`
   - `energy_traded`: `(seller, buyer, kwh_traded, total_cost)`
+
+## Prepaid Bundle Packages (#965)
+
+Users can purchase prepaid energy bundles (e.g. 100 kWh at a discounted price)
+instead of only time-based plans. Implemented in `solar_grid/src/bundles.rs`.
+
+### `PlanBundle` struct
+
+| Field              | Type     | Description                                                        |
+|--------------------|----------|--------------------------------------------------------------------|
+| `id`               | `u64`    | Sequential bundle id (0-based)                                     |
+| `name`             | `String` | Human-readable bundle name                                         |
+| `kwh_amount`       | `u64`    | Energy units (kWh) included in the bundle                          |
+| `price`            | `i128`   | Bundle price in the payment token                                  |
+| `discount_percent` | `u32`    | Bulk discount applied relative to the base tariff (0..=100)        |
+| `expiry_days`      | `u64`    | Number of days after purchase before the bundle units expire       |
+| `active`           | `bool`   | Whether the bundle can still be purchased                          |
+
+### `create_bundle(name, kwh_amount, price, discount_percent, expiry_days) -> u64`
+
+Admin-only (requires the administrator's authorization). Defines a new prepaid
+bundle and returns its id. Rejects zero `kwh_amount`, non-positive `price`,
+`discount_percent > 100`, and `expiry_days == 0`.
+
+### `purchase_bundle(buyer, bundle_id)`
+
+Requires authorization from `buyer`. Transfers `price` of the configured payment
+token from `buyer` to the contract and credits `kwh_amount` bundle units to the
+buyer. Rejects unknown or inactive bundles and insufficient token balance or
+allowance. Emits `BundlePurchased`.
+
+### Bundle unit tracking and expiry
+
+Bundle units are tracked separately from the meter's regular prepaid balance:
+each purchase records a `BundleBalance` entry with the remaining `units` and an
+`expires_at` timestamp computed as `purchase_time + expiry_days * 86_400`. Usage
+consumes bundle units before the regular balance, and units whose `expires_at`
+has passed are ignored (treated as expired) on the next state check. Views:
+`get_bundle(bundle_id)`, `get_bundles(offset, limit)` (limit capped at 100),
+`get_bundle_balance(owner)`, and `get_active_bundle_units(owner)`.
+
+### Events
+
+#### BundlePurchased
+- **Topic 0:** `bndl_buy` (symbol_short)
+- **Topic 1:** `solargrid` (EVT_NS)
+- **Topic 2:** `bundle_id` (u64)
+- **Data:** `(buyer: Address, kwh_amount: u64, price: i128, expires_at: u64)`
+
+Emitted by `purchase_bundle` for every successful purchase.
+
+### Tests
+
+Bundle logic is covered by `test_create_bundle`, `test_create_bundle_rejects_invalid_input`,
+`test_purchase_bundle_credits_units`, `test_purchase_bundle_rejects_inactive_bundle`,
+`test_bundle_units_tracked_separately_from_balance`,
+`test_bundle_units_expire_after_expiry_days`, and
+`test_purchase_bundle_emits_event` (issue #965).
