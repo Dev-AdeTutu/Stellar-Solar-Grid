@@ -200,6 +200,12 @@ pub enum ContractError {
     InvalidCarbonGeneration = 87,
     /// A carbon verification/certification reference is required (#1043).
     CarbonVerificationRefMissing = 88,
+    /// No prepaid bundle exists with the given id (#965).
+    BundleNotFound = 89,
+    /// Prepaid bundle parameters are invalid (#965).
+    InvalidBundle = 90,
+    /// The prepaid bundle has expired (#965).
+    BundleExpired = 91,
 }
 
 pub mod algo_market;
@@ -271,6 +277,42 @@ const MAX_METADATA_VALUE_LEN: u32 = 100;
 const EXPORT_RATE: Symbol = symbol_short!("EXP_RATE");
 /// Maximum page size for `get_export_history` (Issue #990).
 const MAX_EXPORT_PAGE: u32 = 100;
+
+// ── Prepaid bundle packages (#965) ───────────────────────────────────────────
+
+/// Storage key for the sequential bundle id counter.
+const BUNDLE_COUNT: Symbol = symbol_short!("BND_CNT");
+/// Storage key for a per-meter prepaid bundle-unit balance.
+const BUNDLE_BAL: Symbol = symbol_short!("BND_BAL");
+/// Maximum discount percentage allowed for a prepaid bundle.
+const MAX_BUNDLE_DISCOUNT_PERCENT: u32 = 100;
+
+/// A prepaid energy bundle offered by the provider (#965).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanBundle {
+    pub kwh_amount: u64,
+    pub price: i128,
+    pub discount_percent: u32,
+    pub expiry_days: u64,
+}
+
+/// Per-meter record of purchased prepaid bundle units (#965).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundlePurchase {
+    pub kwh_amount: u64,
+    pub remaining_kwh: u64,
+    pub expires_at: u64,
+}
+
+/// Storage keys for prepaid bundles (#965).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BundleKey {
+    Bundle(u64),
+    MeterBalance(String),
+}
 
 // ── Reputation-based credit scoring (#1070) ──────────────────────────────────
 
@@ -6855,12 +6897,228 @@ mod tests {
         );
     }
 
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
     #[test]
     fn test_initialize_second_call_returns_already_initialized() {
         let (_env, client, admin, token_address) = setup_with_token();
         assert_eq!(
             client.try_initialize(&admin, &token_address),
             Err(Ok(ContractError::AlreadyInitialized))
+        );
+    }
+
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
         );
     }
 
@@ -6876,6 +7134,114 @@ mod tests {
         );
     }
 
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
     #[test]
     fn test_make_payment_negative_amount_returns_typed_error() {
         let (env, client, _admin, _token_address) = setup_with_token();
@@ -6885,6 +7251,114 @@ mod tests {
         assert_eq!(
             client.try_make_payment(&meter_id, &user, &-1_i128, &PaymentPlan::Daily, &None),
             Err(Ok(ContractError::InvalidAmount))
+        );
+    }
+
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
         );
     }
 
@@ -10607,6 +11081,114 @@ mod tests {
         );
         client.set_consumption_limit(&meter_id, &100_i128, &LimitPeriod::Monthly);
         assert_eq!(client.get_meter(&meter_id).limit_period, LimitPeriod::Monthly);
+    }
+
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
     }
 }
 
