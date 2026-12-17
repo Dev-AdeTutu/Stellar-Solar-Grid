@@ -83,6 +83,44 @@ def load_model(model_dir: str = './models/latest'):
         return False
 
 
+def _predict_with_uncertainty(recent_df: pd.DataFrame, horizon: int) -> Dict:
+    """
+    Generate a point forecast plus p10/p50/p90 quantiles when the model
+    supports uncertainty estimation.
+
+    Returns a dict with 'predictions' and, when available, 'p10', 'p50', 'p90'.
+    Models without uncertainty support fall back to point forecasts only.
+    """
+    result: Dict = {}
+
+    if hasattr(model, 'predict_with_uncertainty'):
+        try:
+            uncertainty = model.predict_with_uncertainty(recent_df, horizon)
+            predictions = uncertainty.get('predictions')
+            if predictions is None:
+                predictions = uncertainty.get('p50')
+            result['predictions'] = np.asarray(predictions)
+            for key in ('p10', 'p50', 'p90'):
+                if uncertainty.get(key) is not None:
+                    result[key] = np.asarray(uncertainty[key])
+            return result
+        except Exception as e:
+            logger.warning(
+                f"Uncertainty prediction failed for horizon {horizon}, "
+                f"falling back to point forecast: {e}"
+            )
+
+    result['predictions'] = np.asarray(model.predict(recent_df, horizon))
+    return result
+
+
+def _add_quantiles(payload: Dict, prediction_result: Dict) -> None:
+    """Attach p10/p50/p90 quantile arrays to a response payload when present."""
+    for key in ('p10', 'p50', 'p90'):
+        if key in prediction_result:
+            payload[key] = prediction_result[key].tolist()
+
+
 def get_recent_data(hours: int = 168) -> pd.DataFrame:
     """
     Get recent load data for prediction
@@ -190,8 +228,9 @@ def forecast():
             # Fetch from database
             recent_df = get_recent_data(hours=model.sequence_length)
         
-        # Make prediction
-        predictions = model.predict(recent_df, horizon)
+        # Make prediction (with confidence intervals when supported)
+        prediction_result = _predict_with_uncertainty(recent_df, horizon)
+        predictions = prediction_result['predictions']
         
         # Generate timestamps for predictions
         base_time = datetime.fromisoformat(
@@ -207,7 +246,7 @@ def forecast():
         prediction_counter.labels(horizon=horizon).inc()
         prediction_latency.labels(horizon=horizon).observe(latency)
         
-        return jsonify({
+        response = {
             'horizon': horizon,
             'predictions': predictions.tolist(),
             'timestamps': timestamps,
@@ -216,7 +255,10 @@ def forecast():
                 'latency_seconds': latency,
                 'base_timestamp': base_time.isoformat()
             }
-        })
+        }
+        _add_quantiles(response, prediction_result)
+        
+        return jsonify(response)
         
     except Exception as e:
         logger.error(f"Error generating forecast: {e}")
@@ -258,25 +300,26 @@ def forecast_all_horizons():
         else:
             recent_df = get_recent_data(hours=model.sequence_length)
         
-        # Make predictions for all horizons
-        predictions_dict = model.predict_all_horizons(recent_df)
-        
         # Generate timestamps
         base_time = datetime.fromisoformat(
             data.get('timestamp', datetime.now().isoformat())
         )
         
         forecasts = {}
-        for horizon, predictions in predictions_dict.items():
+        for horizon in model.horizons:
+            prediction_result = _predict_with_uncertainty(recent_df, horizon)
+            predictions = prediction_result['predictions']
             timestamps = [
                 (base_time + timedelta(hours=i+1)).isoformat()
                 for i in range(len(predictions))
             ]
             
-            forecasts[str(horizon)] = {
+            entry = {
                 'predictions': predictions.tolist(),
                 'timestamps': timestamps
             }
+            _add_quantiles(entry, prediction_result)
+            forecasts[str(horizon)] = entry
             
             prediction_counter.labels(horizon=horizon).inc()
         
@@ -334,8 +377,9 @@ def forecast_batch():
             else:
                 recent_df = get_recent_data(hours=model.sequence_length)
             
-            # Make prediction
-            predictions = model.predict(recent_df, horizon)
+            # Make prediction (with confidence intervals when supported)
+            prediction_result = _predict_with_uncertainty(recent_df, horizon)
+            predictions = prediction_result['predictions']
             
             base_time = datetime.fromisoformat(timestamp_str)
             pred_timestamps = [
@@ -343,11 +387,13 @@ def forecast_batch():
                 for i in range(len(predictions))
             ]
             
-            results.append({
+            entry = {
                 'base_timestamp': timestamp_str,
                 'predictions': predictions.tolist(),
                 'timestamps': pred_timestamps
-            })
+            }
+            _add_quantiles(entry, prediction_result)
+            results.append(entry)
         
         return jsonify({
             'horizon': horizon,

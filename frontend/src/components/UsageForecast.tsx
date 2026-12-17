@@ -6,8 +6,12 @@ import type { UsageDataPoint } from "./UsageChart";
 export interface ForecastDay {
   date: string;
   predictedUsage: number;
-  lowerBound: number;
-  upperBound: number;
+  lowerBound?: number;
+  upperBound?: number;
+  /** Quantile forecasts (p10/p50/p90) when provided by the ML service. */
+  p10?: number;
+  p50?: number;
+  p90?: number;
   predictedSolar: number;
   temperature: number;
   cloudCover: number;
@@ -21,6 +25,29 @@ export interface ForecastResponse {
   willRunOutOfCredit: boolean;
   depletionDate?: string | null;
   daysUntilDepletion?: number | null;
+  /** Optional model-level quantile metadata. */
+  quantiles?: {
+    p10?: number;
+    p50?: number;
+    p90?: number;
+  };
+}
+
+/**
+ * Resolve the lower/upper confidence bounds for a forecast day.
+ * Prefers explicit lowerBound/upperBound, then p10/p90 quantiles, and
+ * falls back to the point forecast when no uncertainty data is available.
+ */
+function resolveBounds(day: ForecastDay): { lower: number; upper: number } | null {
+  const lower = day.lowerBound ?? day.p10;
+  const upper = day.upperBound ?? day.p90;
+  if (typeof lower !== "number" || typeof upper !== "number") return null;
+  if (!Number.isFinite(lower) || !Number.isFinite(upper)) return null;
+  return { lower: Math.min(lower, upper), upper: Math.max(lower, upper) };
+}
+
+function resolvePoint(day: ForecastDay): number {
+  return day.p50 ?? day.predictedUsage;
 }
 
 export interface UsageForecastProps {
@@ -162,8 +189,19 @@ export default function UsageForecast({
     const innerWidth = CHART_WIDTH - PADDING.left - PADDING.right;
     const innerHeight = CHART_HEIGHT - PADDING.top - PADDING.bottom;
 
+    const bounds = days.map(resolveBounds);
+    const hasBand = bounds.some((b) => b !== null);
+
     const maxY = Math.max(
-      ...days.map((d) => Math.max(d.upperBound, d.predictedUsage, d.predictedSolar)),
+      ...days.map((d, i) => {
+        const b = bounds[i];
+        return Math.max(
+          b ? b.upper : 0,
+          resolvePoint(d),
+          d.predictedUsage,
+          d.predictedSolar,
+        );
+      }),
       0.0001,
     );
     const minY = 0;
@@ -173,18 +211,30 @@ export default function UsageForecast({
     const yFor = (v: number) =>
       PADDING.top + innerHeight - ((v - minY) / (maxY - minY)) * innerHeight;
 
-    const usagePoints = days.map((d, i) => ({ x: xFor(i), y: yFor(d.predictedUsage) }));
+    const usagePoints = days.map((d, i) => ({ x: xFor(i), y: yFor(resolvePoint(d)) }));
     const solarPoints = days.map((d, i) => ({ x: xFor(i), y: yFor(d.predictedSolar) }));
 
-    const bandTop = days.map((d, i) => ({ x: xFor(i), y: yFor(d.upperBound) }));
-    const bandBottom = days.map((d, i) => ({ x: xFor(i), y: yFor(d.lowerBound) }));
-    const bandPath = `${buildPath(bandTop)} L${bandBottom[bandBottom.length - 1].x.toFixed(2)},${bandBottom[
-      bandBottom.length - 1
-    ].y.toFixed(2)} ${bandBottom
-      .slice()
-      .reverse()
-      .map((p) => `L${p.x.toFixed(2)},${p.y.toFixed(2)}`)
-      .join(" ")} Z`;
+    let bandPath: string | null = null;
+    if (hasBand) {
+      // Use the resolved bounds where available; fall back to the point forecast
+      // for days missing quantile data so the band stays continuous.
+      const bandTop = days.map((d, i) => {
+        const b = bounds[i];
+        return { x: xFor(i), y: yFor(b ? b.upper : resolvePoint(d)) };
+      });
+      const bandBottom = days.map((d, i) => {
+        const b = bounds[i];
+        return { x: xFor(i), y: yFor(b ? b.lower : resolvePoint(d)) };
+      });
+      const lastBottom = bandBottom[bandBottom.length - 1];
+      bandPath = `${buildPath(bandTop)} L${lastBottom.x.toFixed(2)},${lastBottom.y.toFixed(
+        2,
+      )} ${bandBottom
+        .slice()
+        .reverse()
+        .map((p) => `L${p.x.toFixed(2)},${p.y.toFixed(2)}`)
+        .join(" ")} Z`;
+    }
 
     return {
       days,
@@ -194,6 +244,7 @@ export default function UsageForecast({
       usagePath: buildPath(usagePoints),
       solarPath: buildPath(solarPoints),
       bandPath,
+      hasBand,
       usagePoints,
       solarPoints,
     };
@@ -283,8 +334,15 @@ export default function UsageForecast({
               kWh
             </text>
 
-            {/* Confidence band */}
-            <path d={chart.bandPath} fill="rgba(250, 204, 21, 0.15)" stroke="none" />
+            {/* Confidence band (p10–p90) */}
+            {chart.bandPath && (
+              <path
+                d={chart.bandPath}
+                fill="rgba(250, 204, 21, 0.15)"
+                stroke="rgba(250, 204, 21, 0.35)"
+                strokeWidth={0.5}
+              />
+            )}
 
             {/* Usage prediction line */}
             <path
@@ -335,13 +393,15 @@ export default function UsageForecast({
               <span className="inline-block w-3 h-0.5 bg-solar-yellow" aria-hidden="true" />
               Predicted usage
             </span>
-            <span className="inline-flex items-center gap-1">
-              <span
-                className="inline-block w-3 h-2 bg-solar-yellow/20 border border-solar-yellow/30"
-                aria-hidden="true"
-              />
-              Confidence band
-            </span>
+            {chart.hasBand && (
+              <span className="inline-flex items-center gap-1">
+                <span
+                  className="inline-block w-3 h-2 bg-solar-yellow/20 border border-solar-yellow/30"
+                  aria-hidden="true"
+                />
+                Confidence band (p10–p90)
+              </span>
+            )}
             <span className="inline-flex items-center gap-1">
               <span className="inline-block w-3 h-0.5 bg-sky-400" aria-hidden="true" />
               Solar generation
@@ -366,7 +426,15 @@ export default function UsageForecast({
                     <td className="py-1 px-2 text-right">{Math.round(d.temperature)}°C</td>
                     <td className="py-1 px-2 text-right">{Math.round(d.cloudCover)}%</td>
                     <td className="py-1 pl-2 text-right text-solar-yellow">
-                      {d.predictedUsage.toFixed(2)}
+                      {resolvePoint(d).toFixed(2)}
+                      {(() => {
+                        const b = resolveBounds(d);
+                        return b ? (
+                          <span className="block text-[10px] text-gray-500">
+                            {b.lower.toFixed(2)}–{b.upper.toFixed(2)}
+                          </span>
+                        ) : null;
+                      })()}
                     </td>
                   </tr>
                 ))}
