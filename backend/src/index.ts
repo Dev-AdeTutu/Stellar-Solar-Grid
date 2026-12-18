@@ -17,7 +17,7 @@ import * as OpenApiValidator from "express-openapi-validator";
 import { stellarService, server, NETWORK_PASSPHRASE } from "./lib/stellar.js";
 import { createMeterRouter } from "./routes/meters.js";
 import { paymentsRouter } from "./routes/payments.js";
-import { receiptsRouter } from "./routes/receipts.js";
+import { invoiceRouter, receiptsRouter } from "./routes/receipts.js";
 import { certificatesRouter } from "./routes/certificates.js";
 import { createMeterQrRouter } from "./routes/meterQr.js";
 import { webhookRouter } from "./routes/webhooks.js";
@@ -152,6 +152,8 @@ import { federatedRouter } from "./routes/federated.js";
 import { startFederatedCoordinator, stopFederatedCoordinator } from "./lib/federatedLearning.js";
 // Climate risk assessment
 import { climateRiskRouter } from "./routes/climateRisk.js";
+import { lakeRouter, adminLakeRouter } from "./routes/lake.js";
+import { adminAuditRouter } from "./routes/adminAudit.js";
 
 // â”€â”€ Rate-limit config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Closes #539: all env-var parsing lives in config/rateLimits.ts; this file
@@ -220,6 +222,8 @@ app.use(complianceMonitor);
 app.use("/api/compliance", complianceRouter);
 app.use("/api/benchmarking", benchmarkingRouter);
 app.use("/api/education", educationRouter);
+app.use("/api/meters", invoiceRouter);
+app.use("/api/receipts", receiptsRouter);
 app.use("/api/meters", createMeterRouter(stellarService));
 app.use("/api/payments", paymentsRouter);
 app.use("/api/webhooks", webhookRouter);
@@ -241,6 +245,8 @@ function isOutdated(version: string): boolean {
 }
 
 app.use("/api/admin", writeLimiter, adminLoginRouter);
+app.use("/api/admin", adminLakeRouter);
+app.use("/api/admin", adminAuditRouter);
 app.use("/api/admin", writeLimiter, adminKeysRouter);
 app.use("/api/meters/map", meterMapRouter);
 app.use("/api/keys", writeLimiter, apiKeysRouter);

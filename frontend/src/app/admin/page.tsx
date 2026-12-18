@@ -503,9 +503,42 @@ function TransactionAuditLog() {
   );
 }
 
+function LakeQueryPanel() {
+  const [sql, setSql] = useState("SELECT * FROM meter_telemetry LIMIT 100");
+  const [result, setResult] = useState<{ rows?: Record<string, unknown>[]; error?: string; executionTimeMs?: number } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function runQuery(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/admin/lake/query`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ sql }) });
+      const data = await res.json();
+      setResult(res.ok ? data : { error: data.error ?? "Query failed" });
+    } catch {
+      setResult({ error: "Network error — could not reach server" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-white/5 p-5 space-y-3">
+      <h2 className="text-lg font-semibold">Data Lake Query</h2>
+      <p className="text-xs opacity-60">Read-only queries against the meter telemetry lake. Results are capped at 10,000 rows.</p>
+      <form onSubmit={runQuery} className="space-y-3">
+        <textarea value={sql} onChange={(e) => setSql(e.target.value)} rows={4} className="w-full rounded-lg border border-white/10 bg-solar-dark px-3 py-2 font-mono text-xs text-white focus:border-solar-yellow focus:outline-none" />
+        <button disabled={busy} className="rounded-lg bg-solar-yellow px-4 py-2 text-sm font-semibold text-solar-dark disabled:opacity-50">{busy ? "Running…" : "Run query"}</button>
+      </form>
+      {result?.error && <p className="text-sm text-red-400">{result.error}</p>}
+      {result?.rows && <><p className="text-xs opacity-60">{result.rows.length} rows · {result.executionTimeMs ?? 0} ms</p><pre className="max-h-96 overflow-auto rounded-lg bg-solar-dark p-3 text-xs text-gray-300">{JSON.stringify(result.rows, null, 2)}</pre></>}
+    </div>
+  );
+}
+
 // ── Main admin page ──────────────────────────────────────────────────────────
 
-type AdminTab = "overview" | "users" | "transactions" | "system" | "caps";
+type AdminTab = "overview" | "users" | "transactions" | "system" | "caps" | "lake";
 
 export default function AdminPage() {
   const router = useRouter();
@@ -533,6 +566,7 @@ export default function AdminPage() {
     { key: "transactions", label: "Transactions" },
     { key: "system", label: "System Health" },
     { key: "caps", label: "Usage Caps" },
+    { key: "lake", label: "Data Lake" },
   ];
 
   return (
@@ -576,6 +610,7 @@ export default function AdminPage() {
           {activeTab === "transactions" && <TransactionAuditLog />}
           {activeTab === "system" && <SystemHealthPanel />}
           {activeTab === "caps" && <DailyCapForm />}
+          {activeTab === "lake" && <LakeQueryPanel />}
         </div>
       </main>
     </>

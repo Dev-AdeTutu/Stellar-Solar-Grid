@@ -42,6 +42,20 @@ export type AuditFilter = {
   offset?: number;
 };
 
+export type AdminAuditEntry = {
+  id: number;
+  actor: string;
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  diff: string;
+  ip: string | null;
+  user_agent: string | null;
+  created_at: string;
+  prev_hash: string;
+  hash: string;
+};
+
 export type ForensicEventInput = {
   /** Threat classification, e.g. "port_scan", "brute_force", "command_injection", "anomaly". */
   threatType: string;
@@ -91,6 +105,25 @@ const db = (() => {
     CREATE INDEX IF NOT EXISTS idx_audit_provider ON audit_log (provider_id, id);
     CREATE INDEX IF NOT EXISTS idx_audit_meter ON audit_log (provider_id, meter_id, timestamp);
     CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log (provider_id, action, timestamp);
+    CREATE TABLE IF NOT EXISTS admin_audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      actor TEXT NOT NULL,
+      action TEXT NOT NULL,
+      resource_type TEXT NOT NULL,
+      resource_id TEXT,
+      diff TEXT NOT NULL DEFAULT '{}',
+      ip TEXT,
+      user_agent TEXT,
+      created_at TEXT NOT NULL,
+      prev_hash TEXT NOT NULL,
+      hash TEXT NOT NULL UNIQUE
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_audit_actor ON admin_audit_log (actor, id);
+    CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit_log (action, id);
+    CREATE TRIGGER IF NOT EXISTS admin_audit_no_update BEFORE UPDATE ON admin_audit_log
+      BEGIN SELECT RAISE(ABORT, 'admin_audit_log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS admin_audit_no_delete BEFORE DELETE ON admin_audit_log
+      BEGIN SELECT RAISE(ABORT, 'admin_audit_log is append-only'); END;
     -- Append-only: block updates and deletes at the storage layer.
     CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
       BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
@@ -129,6 +162,32 @@ const db = (() => {
   `);
   return d;
 })();
+
+const ADMIN_GENESIS = "0".repeat(64);
+const adminAuditHash = (entry: Omit<AdminAuditEntry, "id" | "hash">) => crypto
+  .createHash("sha256").update(JSON.stringify(entry)).digest("hex");
+
+export const recordAdminAudit = db.transaction((input: Omit<AdminAuditEntry, "id" | "created_at" | "prev_hash" | "hash">): AdminAuditEntry => {
+  const previous = db.prepare("SELECT hash FROM admin_audit_log ORDER BY id DESC LIMIT 1").get() as { hash: string } | undefined;
+  const base = { ...input, created_at: new Date().toISOString(), prev_hash: previous?.hash ?? ADMIN_GENESIS };
+  const hash = adminAuditHash(base);
+  const result = db.prepare(`INSERT INTO admin_audit_log
+    (actor, action, resource_type, resource_id, diff, ip, user_agent, created_at, prev_hash, hash)
+    VALUES (@actor, @action, @resource_type, @resource_id, @diff, @ip, @user_agent, @created_at, @prev_hash, @hash)`).run({ ...base, hash });
+  return { id: Number(result.lastInsertRowid), ...base, hash };
+});
+
+export function queryAdminAudit(filter: { actor?: string; action?: string; from?: string; to?: string; limit?: number; cursor?: number }): AdminAuditEntry[] {
+  const where: string[] = [];
+  const params: Record<string, unknown> = {};
+  if (filter.actor) { where.push("actor = @actor"); params.actor = filter.actor; }
+  if (filter.action) { where.push("action = @action"); params.action = filter.action; }
+  if (filter.from) { where.push("created_at >= @from"); params.from = filter.from; }
+  if (filter.to) { where.push("created_at <= @to"); params.to = filter.to; }
+  if (Number.isFinite(filter.cursor)) { where.push("id > @cursor"); params.cursor = filter.cursor; }
+  params.limit = Math.min(Math.max(filter.limit ?? 100, 1), 10_000);
+  return db.prepare(`SELECT * FROM admin_audit_log ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id ASC LIMIT @limit`).all(params) as AdminAuditEntry[];
+}
 
 function computeHash(e: Omit<AuditEntry, "id" | "hash">): string {
   const payload = [

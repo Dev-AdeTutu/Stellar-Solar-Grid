@@ -355,8 +355,8 @@ const MAX_BATCH_SIZE = Math.min(
 let bridgeStarted = false;
 
 const FALLBACK_LOW_BALANCE_THRESHOLD = parseInt(
-  process.env.LOW_BALANCE_THRESHOLD ?? "1000000",
-); // 0.1 XLM in stroops
+  process.env.USER_LOW_BALANCE_THRESHOLD ?? process.env.LOW_BALANCE_THRESHOLD ?? "500000",
+); // 0.05 XLM in stroops
 
 // Module-scope batch state so shutdown and flush share the same buffer
 let pending: Reading[] = [];
