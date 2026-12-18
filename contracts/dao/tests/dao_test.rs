@@ -175,3 +175,277 @@ fn test_sybil_fresh_tokens_rejected() {
     client.mint_governance_tokens(&sybil, &50);
     client.cast_vote(&id, &sybil, &true, &50);
 }
+
+// ── Treasury multi-sig for large spends (#1329) ─────────────────────────────
+//
+// The real TreasurySigner set / approval tracking lives in the
+// multisig_wallet contract (different soroban-sdk major), so the DAO side is
+// tested against a mock exposing the same entry points the DAO calls:
+// add/remove_treasury_signer, set_treasury_required_approvals and
+// consume_treasury_spend.
+
+use soroban_sdk::{contract, contractimpl, Symbol, Vec};
+use stellar_solar_dao::TREASURY_MULTISIG_THRESHOLD;
+
+#[contract]
+pub struct MockTreasuryMultisig;
+
+#[contractimpl]
+impl MockTreasuryMultisig {
+    pub fn add_treasury_signer(env: Env, signer: Address) {
+        let mut signers = Self::signers(env.clone());
+        signers.push_back(signer);
+        env.storage().instance().set(&symbol_short!("signers"), &signers);
+    }
+
+    pub fn remove_treasury_signer(env: Env, signer: Address) {
+        let mut kept = Vec::new(&env);
+        for s in Self::signers(env.clone()).iter() {
+            if s != signer {
+                kept.push_back(s);
+            }
+        }
+        env.storage().instance().set(&symbol_short!("signers"), &kept);
+    }
+
+    pub fn set_treasury_required_approvals(env: Env, required: u32) {
+        env.storage()
+            .instance()
+            .set(&symbol_short!("required"), &required);
+    }
+
+    pub fn consume_treasury_spend(
+        env: Env,
+        dao_proposal_id: u64,
+        recipient: Address,
+        amount: i128,
+    ) -> bool {
+        env.storage()
+            .instance()
+            .set(&symbol_short!("last_id"), &dao_proposal_id);
+        env.storage()
+            .instance()
+            .set(&symbol_short!("last_to"), &recipient);
+        env.storage()
+            .instance()
+            .set(&symbol_short!("last_amt"), &amount);
+        env.storage()
+            .instance()
+            .get(&symbol_short!("approved"))
+            .unwrap_or(false)
+    }
+
+    // Test controls / views.
+    pub fn mock_set_approved(env: Env, approved: bool) {
+        env.storage()
+            .instance()
+            .set(&symbol_short!("approved"), &approved);
+    }
+
+    pub fn signers(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&symbol_short!("signers"))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    pub fn required(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&symbol_short!("required"))
+            .unwrap_or(0)
+    }
+
+    pub fn last_consumed(env: Env) -> (u64, Option<Address>, i128) {
+        (
+            env.storage()
+                .instance()
+                .get(&symbol_short!("last_id"))
+                .unwrap_or(0),
+            env.storage().instance().get(&symbol_short!("last_to")),
+            env.storage()
+                .instance()
+                .get(&symbol_short!("last_amt"))
+                .unwrap_or(0),
+        )
+    }
+}
+
+fn setup_treasury(env: &Env) -> (GovernanceDaoContractClient<'_>, Address, Address) {
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, GovernanceDaoContract);
+    let client = GovernanceDaoContractClient::new(env, &contract_id);
+    let founder = Address::generate(env);
+    client.initialize(&founder, &1000, &3600, &1800, &10);
+    client.deposit_treasury(&founder, &1_000_000);
+    let recipient = Address::generate(env);
+    (client, founder, recipient)
+}
+
+/// Create a proposal, pass it, queue it and advance past the time-lock.
+/// Returns the proposal id, ready for `execute_proposal`.
+fn pass_and_queue(
+    env: &Env,
+    client: &GovernanceDaoContractClient,
+    founder: &Address,
+    key: Symbol,
+    value: i128,
+    recipient: Option<Address>,
+    amount: i128,
+) -> u64 {
+    let id = client.create_proposal(
+        founder,
+        &String::from_str(env, "proposal"),
+        &String::from_str(env, "proposal"),
+        &key,
+        &value,
+        &recipient,
+        &amount,
+        &VotingMode::TokenWeighted,
+    );
+    client.cast_vote(&id, founder, &true, &100);
+    env.ledger().with_mut(|li| li.timestamp += 3601);
+    assert_eq!(client.queue_proposal(&id), ProposalStatus::Queued);
+    env.ledger().with_mut(|li| li.timestamp += 1801);
+    id
+}
+
+#[test]
+fn test_below_threshold_spend_needs_no_multisig() {
+    let env = Env::default();
+    let (client, founder, recipient) = setup_treasury(&env);
+    assert_eq!(client.get_treasury_multisig(), None);
+
+    // Exactly at the threshold executes on vote + time-lock alone.
+    let id = pass_and_queue(
+        &env,
+        &client,
+        &founder,
+        symbol_short!("GRANT"),
+        0,
+        Some(recipient),
+        TREASURY_MULTISIG_THRESHOLD,
+    );
+    client.execute_proposal(&id);
+    assert_eq!(client.treasury_balance(), 1_000_000 - TREASURY_MULTISIG_THRESHOLD);
+}
+
+#[test]
+fn test_above_threshold_spend_blocked_without_multisig_or_approval() {
+    let env = Env::default();
+    let (client, founder, recipient) = setup_treasury(&env);
+    let amount = TREASURY_MULTISIG_THRESHOLD + 1;
+
+    // No multisig configured: large spend fails closed, funds do not move.
+    let id = pass_and_queue(
+        &env,
+        &client,
+        &founder,
+        symbol_short!("GRANT"),
+        0,
+        Some(recipient.clone()),
+        amount,
+    );
+    assert!(client.try_execute_proposal(&id).is_err());
+    assert_eq!(client.treasury_balance(), 1_000_000);
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Queued);
+
+    // Configure the multisig via a voted, time-locked TS_MSIG proposal.
+    let mock_id = env.register_contract(None, MockTreasuryMultisig);
+    let mock = MockTreasuryMultisigClient::new(&env, &mock_id);
+    let cfg = pass_and_queue(
+        &env,
+        &client,
+        &founder,
+        symbol_short!("TS_MSIG"),
+        0,
+        Some(mock_id.clone()),
+        0,
+    );
+    client.execute_proposal(&cfg);
+    assert_eq!(client.get_treasury_multisig(), Some(mock_id));
+
+    // Still blocked until treasury signers approve (mock: not approved).
+    assert!(client.try_execute_proposal(&id).is_err());
+    assert_eq!(client.treasury_balance(), 1_000_000);
+
+    // Once M-of-N approval exists, the same proposal executes and the DAO
+    // presents the exact (proposal, recipient, amount) tuple for checking.
+    mock.mock_set_approved(&true);
+    client.execute_proposal(&id);
+    assert_eq!(client.treasury_balance(), 1_000_000 - amount);
+    assert_eq!(mock.last_consumed(), (id, Some(recipient), amount));
+}
+
+#[test]
+fn test_treasury_signers_appointed_and_removed_by_governance_proposal() {
+    let env = Env::default();
+    let (client, founder, _recipient) = setup_treasury(&env);
+    let mock_id = env.register_contract(None, MockTreasuryMultisig);
+    let mock = MockTreasuryMultisigClient::new(&env, &mock_id);
+    let signer = Address::generate(&env);
+
+    // Treasury-admin proposals may not also disburse funds.
+    assert!(client
+        .try_create_proposal(
+            &founder,
+            &String::from_str(&env, "bad"),
+            &String::from_str(&env, "bad"),
+            &symbol_short!("TS_ADD"),
+            &0,
+            &Some(signer.clone()),
+            &100,
+            &VotingMode::TokenWeighted,
+        )
+        .is_err());
+
+    let cfg = pass_and_queue(
+        &env,
+        &client,
+        &founder,
+        symbol_short!("TS_MSIG"),
+        0,
+        Some(mock_id),
+        0,
+    );
+    client.execute_proposal(&cfg);
+
+    // Appointment only takes effect at execution, after vote + time-lock.
+    let add = pass_and_queue(
+        &env,
+        &client,
+        &founder,
+        symbol_short!("TS_ADD"),
+        0,
+        Some(signer.clone()),
+        0,
+    );
+    assert_eq!(mock.signers().len(), 0);
+    client.execute_proposal(&add);
+    assert_eq!(mock.signers().len(), 1);
+    assert_eq!(mock.signers().get(0), Some(signer.clone()));
+
+    let cfg_m = pass_and_queue(
+        &env,
+        &client,
+        &founder,
+        symbol_short!("TS_CFG"),
+        3,
+        None,
+        0,
+    );
+    client.execute_proposal(&cfg_m);
+    assert_eq!(mock.required(), 3);
+
+    let del = pass_and_queue(
+        &env,
+        &client,
+        &founder,
+        symbol_short!("TS_DEL"),
+        0,
+        Some(signer),
+        0,
+    );
+    client.execute_proposal(&del);
+    assert_eq!(mock.signers().len(), 0);
+}
