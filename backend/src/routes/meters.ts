@@ -208,7 +208,6 @@ export function createMeterRouter(stellar: StellarService) {
 
       const result = await stellar.query("get_all_meters", []);
       const allMeters = (StellarSdk.scValToNative(result) as any[]) ?? [];
-
       if (status !== undefined && status !== "online" && status !== "offline") {
         return res.status(400).json({
           error: "status must be online or offline",
@@ -227,6 +226,61 @@ export function createMeterRouter(stellar: StellarService) {
       const total = filteredMeters.length;
       const pageResult = paginateMeters(filteredMeters, page, pageSize);
 
+      // Issue #1325: the contract's get_all_meters(offset, limit) is
+      // paginated (default page 50, cap 100) and returns meter IDs +
+      // has_more. When the caller supplies offset and/or limit, pass them
+      // straight through and hydrate only that page; filters then apply
+      // within the returned page. With neither parameter, aggregate every
+      // contract page (page size 50) so existing page/pageSize + filter
+      // behaviour over the full registry is preserved.
+      const hasOffset = req.query.offset !== undefined;
+      const hasLimit = req.query.limit !== undefined;
+      if (hasOffset || hasLimit) {
+        const offset = hasOffset ? Number(req.query.offset) : 0;
+        const limit = hasLimit ? Number(req.query.limit) : 50;
+        if (
+          !Number.isInteger(offset) || offset < 0 ||
+          !Number.isInteger(limit) || limit < 1
+        ) {
+          return res.status(400).json({
+            error: "offset must be a non-negative integer and limit a positive integer",
+            code: "VALIDATION_ERROR",
+          });
+        }
+        const idPage = await fetchMeterIdPage(stellar, offset, limit);
+        const pageMeters = await fetchMetersByIds(stellar, idPage.ids);
+        const filteredMeters = filterMeters(pageMeters, {
+          owner,
+          active,
+          status,
+          plan,
+          expiresBeforeMs,
+        });
+        res.setHeader("X-Total-Count", String(filteredMeters.length));
+        return res.json({
+          meters: filteredMeters,
+          pagination: {
+            offset: idPage.offset,
+            limit: idPage.limit,
+            has_more: idPage.hasMore,
+            total: filteredMeters.length,
+          },
+        });
+      }
+
+      const allMeters = await fetchAllMeters(stellar);
+
+      // Apply filters BEFORE computing the total count so X-Total-Count and
+      // pagination.total/pages reflect the filtered result set (Issue #1115).
+      const filteredMeters = filterMeters(allMeters, {
+        owner,
+        active,
+        status,
+        plan,
+        expiresBeforeMs,
+      });
+      const total = filteredMeters.length;
+      const pageResult = paginateMeters(filteredMeters, page, pageSize);
       res.setHeader("X-Total-Count", String(total));
       res.json({
         meters: pageResult.meters,
@@ -235,6 +289,7 @@ export function createMeterRouter(stellar: StellarService) {
           pageSize,
           total,
           pages: Math.ceil(total / pageSize),
+          has_more: page * pageSize < total,
         },
       });
     }),
@@ -268,8 +323,7 @@ export function createMeterRouter(stellar: StellarService) {
       // Query on-chain meters
       let allMeters: any[] = [];
       try {
-        const result = await stellar.query("get_all_meters", []);
-        allMeters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+        allMeters = await fetchAllMeters(stellar);
       } catch {
         allMeters = [];
       }
@@ -326,8 +380,7 @@ export function createMeterRouter(stellar: StellarService) {
     requireAdminKey,
     asyncHandler(async (req, res) => {
       const format = req.query.format === "json" ? "json" : "csv";
-      const result = await stellar.query("get_all_meters", []);
-      const meters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+      const meters = await fetchAllMeters(stellar);
 
       if (format === "json") {
         res.setHeader("Content-Disposition", "attachment; filename=meters.json");
@@ -354,8 +407,7 @@ export function createMeterRouter(stellar: StellarService) {
         return res.status(400).json({ error: "Invalid hours parameter", code: "VALIDATION_ERROR" });
       }
 
-      const result = await stellar.query("get_all_meters", []);
-      const allMeters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+      const allMeters = await fetchAllMeters(stellar);
 
       // Issue #596: anchor "now" to the Stellar network's own ledger close
       // time rather than this server's wall clock, so expiry comparisons
@@ -394,8 +446,7 @@ export function createMeterRouter(stellar: StellarService) {
     "/inactive",
     requireAdminKey,
     asyncHandler(async (req, res) => {
-      const result = await stellar.query("get_all_meters", []);
-      const allMeters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+      const allMeters = await fetchAllMeters(stellar);
 
       const inactiveMeters = allMeters.filter((m: any) => !m.active);
 
@@ -1591,7 +1642,6 @@ export function createMeterRouter(stellar: StellarService) {
       });
     }),
   );
-
   /**
    * POST /api/meters/:id/shareholders — add a co-owner with a share (Issue #1061).
    *

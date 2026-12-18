@@ -261,7 +261,8 @@ The `Meter` struct carries a `version: u32` field (currently `1`). When the stru
    make migrate-all CONTRACT_ID=<id> ADMIN_SECRET_KEY=<key> NETWORK=testnet
    ```
 
-   The script calls `get_all_meters` to fetch every registered meter ID, then
+   The script pages through `get_all_meters(offset, limit)` (page size 50,
+   following `has_more`) to fetch every registered meter ID, then
    calls `migrate_meter(meter_id)` for each one, logging per-meter
    success/failure and printing a final summary.  Exit code is `0` only when
    all meters succeed, so it integrates cleanly into CI pipelines.

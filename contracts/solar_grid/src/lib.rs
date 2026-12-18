@@ -1296,6 +1296,11 @@ fn limit_period_start(period: &LimitPeriod, now: u64) -> u64 {
     (now / duration) * duration
 }
 
+/// Default page size for `get_all_meters` when `limit == 0` (Issue #1325).
+pub const GET_ALL_METERS_DEFAULT_LIMIT: u32 = 50;
+/// Hard cap on a single `get_all_meters` page, matching the cap that
+/// `get_all_meters_paginated` has always applied.
+pub const GET_ALL_METERS_MAX_LIMIT: u32 = 100;
 #[contractimpl]
 impl SolarGridContract {
     /// Deployment-time constructor.
@@ -2306,72 +2311,83 @@ impl SolarGridContract {
         Ok(())
     }
 
-    /// Get all registered meters (admin only).
-    /// Returns all Meter structs across the entire contract.
-    /// Used by provider dashboard to display all active meters.
-    pub fn get_all_meters(env: Env) -> Result<Vec<Meter>, ContractError> {
-        Self::require_admin(&env)?;
+    /// Shared paging logic for `get_all_meters` / `get_all_meters_paginated`.
+    /// Caller must have already performed the admin check. Only the meter-ID
+    /// list entry is read -- no per-meter persistent entries are touched --
+    /// so a page stays well inside Soroban read-entry limits no matter how
+    /// many meters are registered (Issue #1325).
+    fn meter_ids_page(env: &Env, offset: u32, limit: u32) -> (Vec<String>, bool) {
+        // limit == 0 means "use the default page size" (50); anything above
+        // the cap is clamped to 100 rather than rejected, as before.
+        let effective_limit = if limit == 0 {
+            GET_ALL_METERS_DEFAULT_LIMIT
+        } else {
+            limit.min(GET_ALL_METERS_MAX_LIMIT)
+        };
+
         let meter_ids: Vec<String> = env
             .storage()
             .instance()
             .get(&METER_LIST)
-            .unwrap_or_else(|| vec![&env]);
-        let mut meters: Vec<Meter> = vec![&env];
-        for meter_id in meter_ids.iter() {
-            let key = DataKey::Meter(meter_id.clone());
-            if let Some(meter) = env.storage().persistent().get(&key) {
-                meters.push_back(meter);
+            .unwrap_or_else(|| vec![env]);
+        let total = meter_ids.len();
+
+        if offset >= total {
+            return (vec![env], false);
+        }
+
+        // saturating_add: offset may be near u32::MAX on a huge registry.
+        let end = offset.saturating_add(effective_limit).min(total);
+        let mut page: Vec<String> = vec![env];
+        for i in offset..end {
+            if let Some(meter_id) = meter_ids.get(i) {
+                page.push_back(meter_id);
             }
         }
-        Ok(meters)
+        (page, end < total)
     }
 
-    /// Get a paginated slice of all registered meters (admin only).
-    /// Returns meter IDs for a given page using offset and limit.
-    /// This is required for mainnet deployments with thousands of meters,
-    /// as get_all_meters would exceed Soroban read entry limits.
+    /// Get a page of registered meter IDs (admin only, Issue #1325).
+    ///
+    /// BREAKING CHANGE: this used to take no arguments and return every
+    /// `Meter` struct in one call, which exceeds Soroban read-entry limits
+    /// once thousands of meters are registered. It now returns one page of
+    /// meter IDs; fetch each meter's fields with `get_meter(meter_id)`.
     ///
     /// # Parameters
     /// - `offset`: Starting position in the meter list (0-indexed)
-    /// - `limit`: Maximum number of meter IDs to return (capped at 100)
+    /// - `limit`: Maximum number of meter IDs to return. `0` selects the
+    ///   default page size of 50; values above 100 are capped at 100.
     ///
     /// # Returns
-    /// A Vec of meter ID Strings for the requested page.
-    /// Empty Vec when offset exceeds total meter count.
+    /// `(meter_ids, has_more)` where `has_more` is true when another page
+    /// exists after this one. An offset at or beyond the meter count (or an
+    /// empty registry) returns `(empty vec, false)`. To enumerate every
+    /// meter, start at offset 0 and advance by the page length while
+    /// `has_more` is true.
+    pub fn get_all_meters(
+        env: Env,
+        offset: u32,
+        limit: u32,
+    ) -> Result<(Vec<String>, bool), ContractError> {
+        Self::require_admin(&env)?;
+        Ok(Self::meter_ids_page(&env, offset, limit))
+    }
+
+    /// Get a paginated slice of all registered meter IDs (admin only).
+    ///
+    /// Retained for existing callers; identical paging to `get_all_meters`
+    /// (including the default-50 / cap-100 limit handling) but without the
+    /// `has_more` flag -- a short page (fewer IDs than `limit`) or an empty
+    /// page marks the end. New code should prefer `get_all_meters`, whose
+    /// `has_more` also handles a final page that is exactly full.
     pub fn get_all_meters_paginated(
         env: Env,
         offset: u32,
         limit: u32,
     ) -> Result<Vec<String>, ContractError> {
         Self::require_admin(&env)?;
-
-        // Cap limit at 100 to prevent single-call overruns
-        let effective_limit = limit.min(100);
-
-        let meter_ids: Vec<String> = env
-            .storage()
-            .instance()
-            .get(&METER_LIST)
-            .unwrap_or_else(|| vec![&env]);
-
-        let total = meter_ids.len();
-
-        // Return empty Vec if offset exceeds meter count
-        if offset >= total {
-            return Ok(vec![&env]);
-        }
-
-        let start = offset as usize;
-        let end = ((offset + effective_limit).min(total)) as usize;
-
-        let mut page: Vec<String> = vec![&env];
-        for i in start..end {
-            if let Some(meter_id) = meter_ids.get(i as u32) {
-                page.push_back(meter_id);
-            }
-        }
-
-        Ok(page)
+        Ok(Self::meter_ids_page(&env, offset, limit).0)
     }
 
     /// Add an address to the meter-owner allowlist.
@@ -8417,7 +8433,8 @@ mod tests {
         }
     }
 
-    /// get_all_meters returns all registered meters across all owners.
+    /// get_all_meters returns a page of meter IDs across all owners
+    /// (Issue #1325: paginated IDs + has_more, no longer Vec<Meter>).
     #[test]
     fn test_get_all_meters_returns_all_registered() {
         let (env, client, _admin) = setup();
@@ -8444,12 +8461,91 @@ mod tests {
             client.register_meter(id, owner);
         }
 
-        let all_meters = client.get_all_meters();
+        // Default page (limit 0 -> 50) covers all 11 meters, so has_more
+        // is false and the IDs come back in registration order.
+        let (all_meters, has_more) = client.get_all_meters(&0_u32, &0_u32);
         assert_eq!(all_meters.len(), 11);
-        for meter in all_meters.iter() {
-            assert!(!meter.active);
-            assert_eq!(meter.units_used, 0);
+        assert!(!has_more);
+        for (i, meter_id) in all_meters.iter().enumerate() {
+            assert_eq!(meter_id, ids[i].clone());
         }
+    }
+
+    /// Issue #1325: has_more is true on first/middle pages, false on the
+    /// last page, and an empty page (offset at/beyond the end, or an empty
+    /// registry) returns ([], false). limit 0 selects the default of 50
+    /// and an over-large limit is capped, not rejected.
+    #[test]
+    fn test_get_all_meters_pagination_has_more_semantics() {
+        let (env, client, _admin) = setup();
+
+        // Empty registry: empty page, no more.
+        let (page, has_more) = client.get_all_meters(&0_u32, &50_u32);
+        assert_eq!(page.len(), 0);
+        assert!(!has_more);
+
+        let user = Address::generate(&env);
+        let ids = [
+            String::from_str(&env, "PGM_1"),
+            String::from_str(&env, "PGM_2"),
+            String::from_str(&env, "PGM_3"),
+            String::from_str(&env, "PGM_4"),
+            String::from_str(&env, "PGM_5"),
+            String::from_str(&env, "PGM_6"),
+            String::from_str(&env, "PGM_7"),
+        ];
+        client.allowlist_add(&user);
+        for id in ids.iter() {
+            client.register_meter(id, &user);
+        }
+
+        // First page.
+        let (page, has_more) = client.get_all_meters(&0_u32, &3_u32);
+        assert_eq!(page.len(), 3);
+        assert!(has_more);
+        assert_eq!(page.get(0), Some(ids[0].clone()));
+        assert_eq!(page.get(2), Some(ids[2].clone()));
+
+        // Middle page.
+        let (page, has_more) = client.get_all_meters(&3_u32, &3_u32);
+        assert_eq!(page.len(), 3);
+        assert!(has_more);
+        assert_eq!(page.get(0), Some(ids[3].clone()));
+
+        // Last page: partial, has_more false.
+        let (page, has_more) = client.get_all_meters(&6_u32, &3_u32);
+        assert_eq!(page.len(), 1);
+        assert!(!has_more);
+        assert_eq!(page.get(0), Some(ids[6].clone()));
+
+        // Exactly-full final page: has_more must still be false (this is
+        // why callers should not infer the end from a short page alone).
+        let (page, has_more) = client.get_all_meters(&4_u32, &3_u32);
+        assert_eq!(page.len(), 3);
+        assert!(!has_more);
+
+        // Offset exactly at / beyond the end: empty page, has_more false.
+        let (page, has_more) = client.get_all_meters(&7_u32, &3_u32);
+        assert_eq!(page.len(), 0);
+        assert!(!has_more);
+        let (page, has_more) = client.get_all_meters(&9999_u32, &50_u32);
+        assert_eq!(page.len(), 0);
+        assert!(!has_more);
+
+        // limit 0 -> default page size (50): everything in one page.
+        let (page, has_more) = client.get_all_meters(&0_u32, &0_u32);
+        assert_eq!(page.len(), 7);
+        assert!(!has_more);
+
+        // Over-large limit is capped at 100, not an error.
+        let (page, has_more) = client.get_all_meters(&0_u32, &10_000_u32);
+        assert_eq!(page.len(), 7);
+        assert!(!has_more);
+
+        // get_all_meters_paginated still works and agrees with the page.
+        let legacy_page = client.get_all_meters_paginated(&3_u32, &3_u32);
+        assert_eq!(legacy_page.len(), 3);
+        assert_eq!(legacy_page.get(0), Some(ids[3].clone()));
     }
 
     /// get_all_meters_paginated returns first page of meter IDs.
@@ -9887,8 +9983,9 @@ mod tests {
             client.register_meter(meter_id, &user);
         }
 
-        let all_meters = client.get_all_meters();
+        let (all_meters, has_more) = client.get_all_meters(&0_u32, &50_u32);
         assert_eq!(all_meters.len(), 12);
+        assert!(!has_more);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import * as StellarSdk from '@stellar/stellar-sdk';
 import { StellarService } from '../lib/stellar.js';
+import { fetchAllMeters } from '../lib/allMeters.js';
 import { getMqttClient } from './mqttClient.js';
 import { logger } from '../lib/logger.js';
 import { listDevices, listPerformance } from '../lib/deviceRegistry.js';
@@ -263,8 +264,7 @@ function scheduleWarnedReset() {
  */
 export async function checkNetworkCongestion(stellar: StellarService) {
   try {
-    const raw = await stellar.query('get_all_meters', []);
-    const meters = (StellarSdk.scValToNative(raw) as any[]) ?? [];
+    const meters = await fetchAllMeters(stellar);
     if (meters.length === 0) return;
 
     let totalLoad = 0;
@@ -341,8 +341,7 @@ export function getCongestionHistory() {
 
 export async function checkDailyLimits(stellar: StellarService) {
   try {
-    const raw = await stellar.query('get_all_meters', []);
-    const meters = (StellarSdk.scValToNative(raw) as any[]) ?? [];
+    const meters = await fetchAllMeters(stellar);
     for (const meter of meters) {
       if (Number(meter.daily_limit) > 0) {
         const ratio = Number(meter.day_spent) / Number(meter.daily_limit);

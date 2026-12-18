@@ -19,6 +19,37 @@ Each explicit transition emits the canonical `ContractPaused` or
 `contract_paused` and `contract_unpaused` events are also emitted for existing
 indexers. Automatic expiry continues to emit the legacy unpause notification.
 
+## Paginated meter listing (Issue #1325)
+
+### `get_all_meters(offset: u32, limit: u32) -> (Vec<String>, bool)` (admin only)
+
+Returns one page of registered meter IDs plus a `has_more` flag. This
+replaces the old unbounded `get_all_meters() -> Vec<Meter>`, which read
+every meter's persistent entry in a single call and would exceed Soroban
+read-entry limits once thousands of meters are registered; the paginated
+form reads only the meter-ID list. Fetch a meter's fields with
+`get_meter(meter_id)` for each ID in the page.
+
+- `offset` is the 0-based start position in the registry.
+- `limit` is the page size: `0` selects the default of 50
+  (`GET_ALL_METERS_DEFAULT_LIMIT`); values above 100 are capped at 100
+  (`GET_ALL_METERS_MAX_LIMIT`), not rejected.
+- `has_more` is `true` when another page exists after this one — including
+  when this page is exactly full but is not the last. An offset at or
+  beyond the meter count (or an empty registry) returns `([], false)`.
+- To enumerate every meter, start at `offset = 0` and advance by the
+  returned page length while `has_more` is `true`. The backend helper
+  (`backend/src/lib/allMeters.ts`) and `scripts/migrate-all.js` both page
+  at 50 this way.
+
+`get_all_meters_paginated(offset, limit) -> Vec<String>` is retained for
+existing callers with identical paging (default 50 / cap 100) but no
+`has_more` flag; new code should prefer `get_all_meters`.
+
+> **Breaking change:** callers of the old no-argument `get_all_meters()`
+> must be updated to pass `offset`/`limit` and handle the
+> `(Vec<String>, bool)` return. Deploy the upgraded contract and the
+> updated backend/script together.
 ## Event Schema
 
 The contract emits Soroban events for real-time monitoring by backend and frontend systems.

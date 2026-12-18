@@ -4,7 +4,8 @@
  *
  * Bulk migration helper — closes #536.
  *
- * Fetches every registered meter via `get_all_meters` and calls
+ * Fetches every registered meter via the paginated
+ * `get_all_meters(offset, limit)` (page size 50, Issue #1325) and calls
  * `migrate_meter(meter_id)` for each one, logging per-meter success/failure
  * and printing a summary at the end.
  *
@@ -154,31 +155,39 @@ async function main() {
   if (DRY_RUN) console.log("  DRY RUN  : true — no transactions will be sent");
   console.log("=".repeat(60));
 
-  // 1. Fetch all registered meters.
-  console.log("\n[1/3] Fetching all registered meters via get_all_meters...");
-  let meters;
+  // 1. Fetch all registered meter IDs, one page at a time (Issue #1325).
+  // get_all_meters(offset, limit) -> (Vec<String>, has_more); the old
+  // unbounded call that returned every Meter struct no longer exists.
+  console.log(
+    "\n[1/3] Fetching all registered meters via get_all_meters(offset, limit)...",
+  );
+  const PAGE_SIZE = 50;
+  const meterIds = [];
   try {
-    const result = await queryContract("get_all_meters");
-    meters = StellarSdk.scValToNative(result) ?? [];
+    let offset = 0;
+    for (;;) {
+      const result = await queryContract("get_all_meters", [
+        StellarSdk.nativeToScVal(offset, { type: "u32" }),
+        StellarSdk.nativeToScVal(PAGE_SIZE, { type: "u32" }),
+      ]);
+      const [pageIds, hasMore] = StellarSdk.scValToNative(result) ?? [[], false];
+      if (!Array.isArray(pageIds)) {
+        throw new Error("Unexpected get_all_meters response: expected (Vec<String>, bool)");
+      }
+      meterIds.push(...pageIds.map(String));
+      // Stop on has_more=false; empty-page guard prevents an infinite loop.
+      if (!hasMore || pageIds.length === 0) break;
+      offset += pageIds.length;
+    }
   } catch (err) {
     console.error("ERROR: Failed to fetch meters:", scrub(err?.message));
     process.exit(1);
   }
 
-  if (!Array.isArray(meters) || meters.length === 0) {
+  if (meterIds.length === 0) {
     console.log("No meters found. Nothing to migrate.");
     process.exit(0);
   }
-
-  // Extract meter IDs from the contract's return value.
-  // The contract returns an array of Meter structs; meter_id is a String field.
-  const meterIds = meters.map((m) => {
-    // Handle both { meter_id: "..." } structs and raw string arrays.
-    if (typeof m === "string") return m;
-    if (m && typeof m.meter_id === "string") return m.meter_id;
-    if (m && typeof m.id === "string") return m.id;
-    return String(m);
-  });
 
   console.log(`Found ${meterIds.length} meter(s):`);
   meterIds.forEach((id, i) => console.log(`  ${i + 1}. ${id}`));
