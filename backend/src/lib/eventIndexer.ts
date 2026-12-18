@@ -10,6 +10,17 @@
  *    the 30s delay target).
  *  - Monitoring: exposes lag / last-sync status and logs an alert when the
  *    indexer falls behind EVENT_INDEXER_ALERT_LAG_MS (default 30s).
+ *
+ * Every contract event is indexed generically (topics + JSON value), so the
+ * structured state-transition events (Issue #1331) need no allowlist entry:
+ * `mtr_reg` (meter:registered { meter_id, owner }), `payment`
+ * (payment:received { meter_id, payer, token_address, amount, plan,
+ * new_expiry, memo }), `usg_upd` (usage:updated { meter_id, units_consumed,
+ * cost, remaining_balance }) and `mtr_migr` (meter:migrated { meter_id,
+ * from_version, to_version }) are stored under topic1 = the action symbol
+ * with subject = meter_id, and are queryable via queryEvents({ action }).
+ * The data-lake ETL (lake/dataLake.ts) exports the operational usage_events
+ * table and does not filter by contract event type.
  */
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -339,4 +350,3 @@ export function indexManualEvent(evt: {
 export function clearIndexedEvents(): void {
   db().exec("DELETE FROM contract_events; DELETE FROM indexer_state;");
 }
-
