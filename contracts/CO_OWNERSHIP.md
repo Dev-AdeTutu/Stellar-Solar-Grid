@@ -65,6 +65,16 @@ Example with a 50% threshold and 100 total shares: a proposal needs more than 50
 - Transfers to the zero address are rejected.
 - Transfers that would reduce an owner below any configured minimum (if enabled) are rejected.
 - Optionally, transfers may require governance approval depending on meter configuration.
+- Before a transfer, the seller's outstanding balance is calculated from
+  their accumulated pro-rata cost-share (plus any debt they assumed, minus
+  amounts already settled). The transfer only completes once that balance
+  (or the transferred fraction of it, for a partial transfer) is settled by
+  the seller or explicitly assumed by the buyer (Issue #1326).
+- A completed transfer emits `OwnershipTransferred { meter, old_owner,
+  new_owner, settled_amount }`, where `settled_amount` is the amount settled
+  by the seller or assumed by the buyer.
+- A co-owner's current balance is exposed at
+  `GET /api/meters/:id/co-owners/:address/balance`.
 
 ## API / Contract Usage
 
@@ -124,6 +134,7 @@ Implementations should emit events for observability:
 
 - `CoOwnersSet { meter, owners }`
 - `SharesTransferred { meter, from, to, amount }`
+- `OwnershipTransferred { meter, old_owner, new_owner, settled_amount }`
 - `CostDistributed { meter, total, per_owner }`
 - `RevenueDistributed { meter, total, per_owner }`
 - `ProposalCreated { meter, proposal_id, action }`
