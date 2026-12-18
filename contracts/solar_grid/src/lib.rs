@@ -233,6 +233,18 @@ const CONTRACT_VERSION: Symbol = symbol_short!("CTR_VER");
 const AUDIT_COUNT: Symbol = symbol_short!("AUD_CNT");
 /// Maximum page size for `get_audit_logs`.
 const MAX_AUDIT_PAGE: u32 = 100;
+/// Maximum number of meters accepted by `batch_deactivate_meters` (and its
+/// `batch_deactivate` alias) in a single transaction (Issue #1330).
+///
+/// Batches above ~50 meters exceed the Soroban per-transaction instruction
+/// budget and fail with resource exhaustion, so the cap is 40 to leave
+/// headroom. A contract invocation cannot split itself across transactions:
+/// callers with more than `MAX_BATCH_SIZE` meters MUST split the IDs into
+/// sub-batches of at most this size and submit one transaction per
+/// sub-batch (the backend `POST /api/meters/batch-deactivate` route does
+/// this automatically). Larger batches are rejected with
+/// [`ContractError::BatchTooLarge`].
+pub const MAX_BATCH_SIZE: u32 = 40;
 const DEFAULT_GRACE_PERIOD: u64 = 7200; // 2 hours (in seconds)
 const GRACE_PERIOD: Symbol = symbol_short!("GRACE_P");
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -4376,7 +4388,13 @@ impl SolarGridContract {
     ///
     /// # Guards
     /// - Caller must be the contract admin.
-    /// - Maximum batch size: 50 (matches `batch_update_usage`).
+    /// - Maximum batch size: [`MAX_BATCH_SIZE`] (40) meter IDs. Batches
+    ///   above ~50 exceed the Soroban instruction limit and fail with
+    ///   resource exhaustion (Issue #1330), so larger requests are rejected
+    ///   up front with [`ContractError::BatchTooLarge`] instead. This
+    ///   contract cannot split a call across transactions — callers must
+    ///   chunk larger ID lists into sub-batches of at most
+    ///   [`MAX_BATCH_SIZE`] and submit one transaction per sub-batch.
     ///
     /// # Emits
     /// - `mtr_deact` for each meter successfully deactivated.
@@ -4389,7 +4407,7 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "batch_deactivate_meters", "contract")?;
 
         let len = meter_ids.len();
-        if len > 50 {
+        if len > MAX_BATCH_SIZE {
             return Err(ContractError::BatchTooLarge);
         }
 
@@ -4456,7 +4474,8 @@ impl SolarGridContract {
         })
     }
 
-    /// Admin-only: alias for batch_deactivate_meters (#811).
+    /// Admin-only: alias for `batch_deactivate_meters` (#811). Same
+    /// [`MAX_BATCH_SIZE`] (40) per-transaction cap applies (Issue #1330).
     pub fn batch_deactivate(
         env: Env,
         meter_ids: Vec<String>,
@@ -6466,7 +6485,6 @@ impl SolarGridContract {
     ) -> quantum_crypto::QuantumMigrationStatus {
         quantum_crypto::migration_status(&env, total_meters)
     }
-
     // ── Issue #1068: Energy commons management ───────────────────────────────
 
     /// Define a shared community energy resource and its boundaries.

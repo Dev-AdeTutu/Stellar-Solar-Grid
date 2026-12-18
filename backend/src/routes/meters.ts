@@ -19,6 +19,7 @@ import {
   validateRequest,
   RegisterMeterSchema,
   BatchRegisterMetersSchema,
+  BatchDeactivateMetersSchema,
   BulkMeterStatusSchema,
   MeterNoteSchema,
 } from "../lib/validation.js";
@@ -37,6 +38,7 @@ import { getBatteryStats } from "../lib/batteryStats.js";
 import { getEdgeStatus } from "../lib/edgeComputing.js";
 import { getTamperHistory } from "../lib/tamperDetection.js";
 import { filterMeters, paginateMeters, parseMeterPagination, buildMeterListPage } from "../lib/meterList.js";
+import { batchDeactivateMeters, MAX_BATCH_SIZE } from "../lib/batchDeactivate.js";
 import {
   calculateCoOwnerBalance,
   accruedCostShare,
@@ -171,7 +173,6 @@ export function getOwnershipTransferEvents(meterId?: string): OwnershipTransferr
     ? ownershipTransferEvents.filter((event) => event.meterId === meterId)
     : [...ownershipTransferEvents];
 }
-
 export function createMeterRouter(stellar: StellarService) {
   const meterRouter = Router();
 
@@ -857,6 +858,98 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(req.params.id, { type: "symbol" }),
       ]);
       res.json({ active: StellarSdk.scValToNative(result) });
+    }),
+  );
+
+  /**
+   * POST /api/meters/batch-deactivate — admin deactivates many meters.
+   *
+   * Issue #1330: one `batch_deactivate_meters` contract call accepts at
+   * most MAX_BATCH_SIZE (40) IDs — larger batches exhaust the Soroban
+   * instruction budget — and a contract cannot split itself across
+   * transactions. So instead of rejecting requests over the cap, this
+   * route auto-splits the IDs into sub-batches of 40 and submits them
+   * sequentially, one transaction per sub-batch, aggregating the
+   * contract's per-meter results.
+   *
+   * Body: { meter_ids: string[] } (1-1000; see BatchDeactivateMetersSchema)
+   * Response: { total, deactivated, skipped, failed, partial_failure,
+   *             chunk_size, chunks: [{ index, meter_ids, status, hash?,
+   *             deactivated, skipped, failed, error? }],
+   *             results: [{ meter_id, success, reason }] }
+   * `skipped` = already inactive / not found (per contract summary);
+   * `failed` = meters whose chunk transaction failed — those chunks are
+   * reported explicitly and do not abort the remaining chunks.
+   * Status: 200 when every chunk submitted, 207 on partial failure,
+   * 502 when every chunk failed.
+   */
+  meterRouter.post(
+    "/batch-deactivate",
+    requireAdminKey,
+    validateRequest({ body: BatchDeactivateMetersSchema }),
+    asyncHandler(async (req, res) => {
+      const { meter_ids } = req.body as { meter_ids: string[] };
+
+      const aggregate = await batchDeactivateMeters(meter_ids, async (chunk) => {
+        // Contract takes Vec<String>; encode IDs as Soroban strings.
+        const encoded = StellarSdk.xdr.ScVal.scvVec(
+          chunk.map((id) => StellarSdk.nativeToScVal(id, { type: "string" })),
+        );
+        const { hash, returnValue } = await stellar.invokeWithResult(
+          "batch_deactivate_meters",
+          [encoded],
+        );
+        if (!returnValue) {
+          throw new Error(
+            `transaction ${hash} confirmed but returned no batch summary; ` +
+              "verify meter states before retrying this chunk",
+          );
+        }
+        const summary = StellarSdk.scValToNative(returnValue) as any;
+        return {
+          hash,
+          total: Number(summary.total),
+          deactivated: Number(summary.deactivated),
+          skipped: Number(summary.skipped),
+          results: (summary.results ?? []).map((r: any) => ({
+            meter_id: String(r.meter_id),
+            success: Boolean(r.success),
+            reason: String(r.reason),
+          })),
+        };
+      });
+
+      // Mirror the single-meter deactivate route: tell each successfully
+      // deactivated meter's relay to switch off (best-effort).
+      for (const result of aggregate.results) {
+        if (!result.success) continue;
+        try {
+          getMqttClient().publish(
+            `solargrid/meters/${result.meter_id}/control`,
+            JSON.stringify({ cmd: "OFF", timestamp: new Date().toISOString() }),
+            { qos: 1 },
+          );
+        } catch (err) {
+          logger.error("Failed to publish MQTT deactivation message", {
+            meterId: result.meter_id,
+            err,
+          });
+        }
+      }
+
+      if (aggregate.failed > 0) {
+        logger.warn("batch-deactivate completed with failed chunks", {
+          total: aggregate.total,
+          deactivated: aggregate.deactivated,
+          skipped: aggregate.skipped,
+          failed: aggregate.failed,
+          chunkSize: MAX_BATCH_SIZE,
+        });
+      }
+
+      const status =
+        aggregate.failed === 0 ? 200 : aggregate.partial_failure ? 207 : 502;
+      res.status(status).json(aggregate);
     }),
   );
 
@@ -1765,7 +1858,6 @@ export function createMeterRouter(stellar: StellarService) {
       });
       ownershipTransferEvents.push(event);
       logger.info("OwnershipTransferred", { ...event });
-
       invalidateCache(`/api/meters/${meterId}`);
 
       return res.json({

@@ -45,6 +45,22 @@ export const BulkMeterStatusSchema = z
   })
   .strict();
 
+/**
+ * Body for POST /api/meters/batch-deactivate (Issue #1330). There is no
+ * 40-ID request cap: the route auto-splits IDs into sub-batches of at most
+ * MAX_BATCH_SIZE (40, the contract's per-transaction cap) and submits one
+ * transaction per sub-batch. The 1,000-ID ceiling only bounds how many
+ * sequential transactions a single request can trigger (25 chunks).
+ */
+export const BatchDeactivateMetersSchema = z
+  .object({
+    meter_ids: z
+      .array(MeterIdSchema)
+      .min(1, "meter_ids must contain at least one entry")
+      .max(1000, "meter_ids cannot exceed 1000 per request"),
+  })
+  .strict();
+
 export const UsageUpdateSchema = z
   .object({
     units: z
