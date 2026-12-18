@@ -77,6 +77,7 @@ import { competitionsRouter } from "./routes/competitions.js";
 import { challengesRouter, startChallengeScheduler } from "./routes/challenges.js";
 import { createDisasterRecoveryRouter } from "./routes/disasterRecovery.js";
 import { communitiesRouter } from "./routes/communities.js";
+import { createGovernanceRouter } from "./routes/governance.js";
 import { smartHomeRouter } from "./routes/smartHome.js";
 import { voiceAssistantRouter } from "./routes/voiceAssistant.js";
 import { startVoiceTokenPruner, stopVoiceTokenPruner } from "./lib/voiceAssistant.js";
@@ -319,6 +320,8 @@ const disasterRecoveryRouter = createDisasterRecoveryRouter();
 app.use("/api/dr", disasterRecoveryRouter);
 app.use("/api/disaster-recovery", disasterRecoveryRouter);
 app.use("/api/communities", communitiesRouter);
+// #1329: DAO treasury multi-sig signers + pending approvals
+app.use("/api/governance", readLimiter, createGovernanceRouter());
 // #968: Customer support ticketing
 app.use("/api/tickets", writeLimiter, supportTicketsRouter);
 app.use("/api/smart-home", smartHomeRouter);

@@ -341,7 +341,7 @@ All event emissions are covered by unit tests:
 - `test_batch_deactivate_skips_nonexistent` — skips meters that don't exist
 - `test_batch_deactivate_mixed` — mix of active, inactive, and nonexistent
 - `test_batch_deactivate_empty` — empty vector returns zero counts
-- `test_batch_deactivate_too_large` — rejects batches over 50 entries
+- `batch_deactivate_caps_batch_size` — rejects batches over `MAX_BATCH_SIZE` (40) entries with `BatchTooLarge`; exactly 40 succeeds (Issue #1330 — larger lists must be chunked client-side across transactions, e.g. via the backend `POST /api/meters/batch-deactivate` route)
 - `test_batch_deactivate_emits_events` — verifies mtr_deact events
 
 ### Bulk Meter Registration (Issue #818)

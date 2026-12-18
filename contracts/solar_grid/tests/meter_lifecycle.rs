@@ -4,7 +4,8 @@ mod common;
 
 use common::Fixture;
 use solar_grid::{
-    ContractError, DataKey, LegacyMeter, LegacyMeterV1, LegacyMeterV2, LegacyMeterV5, PaymentPlan,
+    ContractError, DataKey, LegacyMeter, LegacyMeterV1, LegacyMeterV2, LegacyMeterV5,
+    PaymentPlan, MAX_BATCH_SIZE,
 };
 use soroban_sdk::{testutils::Address as _, vec, Address, Map, String};
 
@@ -184,13 +185,34 @@ fn batch_deactivate_reports_per_meter_outcome() {
 
 #[test]
 fn batch_deactivate_caps_batch_size() {
+    // Issue #1330: batches above ~50 meters exhaust the Soroban instruction
+    // budget, so one transaction accepts at most MAX_BATCH_SIZE (40) IDs;
+    // callers chunk larger lists across transactions.
+    assert_eq!(MAX_BATCH_SIZE, 40);
     let fx = Fixture::new();
-    let mut ids = vec![&fx.env];
-    for _ in 0..51 {
+    let (active, _) = fx.register_and_fund("BD_CAP", 10, PaymentPlan::Daily);
+
+    // Exactly MAX_BATCH_SIZE IDs succeeds (1 deactivated, 39 not found).
+    let mut ids = vec![&fx.env, active.clone()];
+    for _ in 1..MAX_BATCH_SIZE {
         ids.push_back(fx.id("X"));
     }
+    assert_eq!(ids.len(), MAX_BATCH_SIZE);
+    let summary = fx.client.batch_deactivate_meters(&ids);
+    assert_eq!(summary.total, MAX_BATCH_SIZE);
+    assert_eq!(summary.deactivated, 1);
+    assert_eq!(summary.skipped, MAX_BATCH_SIZE - 1);
+    assert!(!fx.client.get_meter(&active).active);
+
+    // MAX_BATCH_SIZE + 1 IDs is rejected up front, via both entry points.
+    ids.push_back(fx.id("X"));
+    assert_eq!(ids.len(), MAX_BATCH_SIZE + 1);
     assert_eq!(
         fx.client.try_batch_deactivate_meters(&ids).err(),
+        Some(Ok(ContractError::BatchTooLarge))
+    );
+    assert_eq!(
+        fx.client.try_batch_deactivate(&ids).err(),
         Some(Ok(ContractError::BatchTooLarge))
     );
 }

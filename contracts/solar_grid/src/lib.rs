@@ -233,6 +233,18 @@ const CONTRACT_VERSION: Symbol = symbol_short!("CTR_VER");
 const AUDIT_COUNT: Symbol = symbol_short!("AUD_CNT");
 /// Maximum page size for `get_audit_logs`.
 const MAX_AUDIT_PAGE: u32 = 100;
+/// Maximum number of meters accepted by `batch_deactivate_meters` (and its
+/// `batch_deactivate` alias) in a single transaction (Issue #1330).
+///
+/// Batches above ~50 meters exceed the Soroban per-transaction instruction
+/// budget and fail with resource exhaustion, so the cap is 40 to leave
+/// headroom. A contract invocation cannot split itself across transactions:
+/// callers with more than `MAX_BATCH_SIZE` meters MUST split the IDs into
+/// sub-batches of at most this size and submit one transaction per
+/// sub-batch (the backend `POST /api/meters/batch-deactivate` route does
+/// this automatically). Larger batches are rejected with
+/// [`ContractError::BatchTooLarge`].
+pub const MAX_BATCH_SIZE: u32 = 40;
 const DEFAULT_GRACE_PERIOD: u64 = 7200; // 2 hours (in seconds)
 const GRACE_PERIOD: Symbol = symbol_short!("GRACE_P");
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -1122,6 +1134,56 @@ pub struct MeterDeactivated {
     pub timestamp: u64,
 }
 
+/// Emitted (topic `mtr_reg`, logical `meter:registered`, Issue #1331) when a
+/// meter is registered, via any registration entry point (single, capacity,
+/// metadata, or batch). Topics are `(EVT_NS, mtr_reg, meter_id)`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeterRegistered {
+    pub meter_id: String,
+    pub owner: Address,
+}
+
+/// Emitted (topic `payment`, logical `payment:received`, Issue #1331) when a
+/// payment is applied to a meter. Topics are `(EVT_NS, payment, meter_id)`.
+/// `new_expiry` is the meter's `expires_at` after the payment
+/// (`u64::MAX` for usage-based plans, which have no time expiry).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaymentReceived {
+    pub meter_id: String,
+    pub payer: Address,
+    pub token_address: Address,
+    pub amount: i128,
+    pub plan: PaymentPlan,
+    pub new_expiry: u64,
+    pub memo: Option<String>,
+}
+
+/// Emitted (topic `usg_upd`, logical `usage:updated`, Issue #1331) when usage
+/// is recorded for a meter. Topics are `(EVT_NS, usg_upd, meter_id)`.
+/// `remaining_balance` is the meter's tracked balance immediately after this
+/// usage deduction (before any auto top-up it may trigger).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageUpdated {
+    pub meter_id: String,
+    pub units_consumed: u64,
+    pub cost: i128,
+    pub remaining_balance: i128,
+}
+
+/// Emitted (topic `mtr_migr`, logical `meter:migrated`, Issue #1331) when a
+/// migration entry point actually upgrades a meter's stored schema.
+/// Topics are `(EVT_NS, mtr_migr, meter_id)`. Idempotent calls on an
+/// already-current meter emit nothing.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeterMigrated {
+    pub meter_id: String,
+    pub from_version: u32,
+    pub to_version: u32,
+}
 /// Emitted (topic `emrg_stop`) when `emergency_stop_all` deactivates every
 /// currently-active meter in one call.
 #[contracttype]
@@ -1767,8 +1829,10 @@ impl SolarGridContract {
             .set(&METER_COUNT, &(count.saturating_add(1)));
 
         // ── INTERACTIONS — emit event after state is fully committed ─────────
-        env.events()
-            .publish((EVT_NS, symbol_short!("mtr_reg"), meter_id), owner);
+        env.events().publish(
+            (EVT_NS, symbol_short!("mtr_reg"), meter_id.clone()),
+            MeterRegistered { meter_id, owner },
+        );
         Ok(())
     }
 
@@ -1942,7 +2006,10 @@ impl SolarGridContract {
 
             env.events().publish(
                 (EVT_NS, symbol_short!("mtr_reg"), meter_id.clone()),
-                owner.clone(),
+                MeterRegistered {
+                    meter_id: meter_id.clone(),
+                    owner: owner.clone(),
+                },
             );
             results.push_back(BatchRegisterResult {
                 meter_id: meter_id.clone(),
@@ -2612,7 +2679,8 @@ impl SolarGridContract {
     /// at MAX_MEMO_LEN bytes; pass `None` to omit it (Issue #766).
     ///
     /// Emits:
-    /// - `payment_received { meter_id, payer, amount, plan, memo }`
+    /// - `payment:received` (topic `payment`) with a [`PaymentReceived`]
+    ///   payload `{ meter_id, payer, token_address, amount, plan, new_expiry, memo }`
     /// - `meter_activated  { meter_id }` (always, since payment activates the meter)
     pub fn make_payment(
         env: Env,
@@ -2751,10 +2819,18 @@ impl SolarGridContract {
         let token_client = token::Client::new(&env, &token_address);
         token_client.transfer(&payer, env.current_contract_address(), &amount);
 
-        // payment_received
+        // payment:received (Issue #1331)
         env.events().publish(
             (EVT_NS, symbol_short!("payment"), meter_id.clone()),
-            (payer, token_address, amount, plan.clone(), memo),
+            PaymentReceived {
+                meter_id: meter_id.clone(),
+                payer,
+                token_address,
+                amount,
+                plan: plan.clone(),
+                new_expiry: expires_at,
+                memo,
+            },
         );
         // plan_changed — emitted whenever a payment switches the meter's active plan,
         // so off-chain services can track plan migrations (e.g. Daily -> Weekly).
@@ -3199,7 +3275,8 @@ impl SolarGridContract {
     /// The delegate must have been previously authorized via `add_delegate`.
     ///
     /// Emits same events as `make_payment`:
-    /// - `payment_received { meter_id, payer (delegate), amount, plan, memo }`
+    /// - `payment:received` (topic `payment`) with a [`PaymentReceived`]
+    ///   payload whose `payer` is the delegate
     /// - `meter_activated { meter_id }`
     pub fn make_delegated_payment(
         env: Env,
@@ -3289,10 +3366,18 @@ impl SolarGridContract {
         let token_client = token::Client::new(&env, &token_address);
         token_client.transfer(&delegate, env.current_contract_address(), &amount);
 
-        // payment_received - payer is the delegate
+        // payment:received (Issue #1331) - payer is the delegate
         env.events().publish(
             (EVT_NS, symbol_short!("payment"), meter_id.clone()),
-            (delegate, token_address, amount, plan.clone(), memo),
+            PaymentReceived {
+                meter_id: meter_id.clone(),
+                payer: delegate,
+                token_address,
+                amount,
+                plan: plan.clone(),
+                new_expiry: expires_at,
+                memo,
+            },
         );
 
         // plan_changed
@@ -3939,7 +4024,8 @@ impl SolarGridContract {
     /// Deducts cost from balance; deactivates meter if balance runs out.
     ///
     /// Emits:
-    /// - `usage_updated    { meter_id, units, cost }`
+    /// - `usage:updated` (topic `usg_upd`) with a [`UsageUpdated`] payload
+    ///   `{ meter_id, units_consumed, cost, remaining_balance }`
     /// - `meter_deactivated { meter_id }` (only when balance hits zero)
     pub fn update_usage(
         env: Env,
@@ -3978,16 +4064,28 @@ impl SolarGridContract {
         if matches!(outcome, UsageOutcome::ConsumptionLimitReached) {
             return Ok(());
         }
+        // Balance immediately after this usage deduction, captured before a
+        // possible auto top-up changes it again (Issue #1331).
+        let remaining_balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MeterBalance(meter_id.clone()))
+            .unwrap_or(0);
 
         // Auto top-up is best-effort for meters that have not opted in. A
         // configured meter uses its token allowance when its post-usage
         // balance is below the owner's threshold.
         let _ = Self::trigger_auto_topup(env.clone(), meter_id.clone());
 
-        // usage_updated
+        // usage:updated (Issue #1331)
         env.events().publish(
             (EVT_NS, symbol_short!("usg_upd"), meter_id.clone()),
-            (units, cost),
+            UsageUpdated {
+                meter_id: meter_id.clone(),
+                units_consumed: units,
+                cost,
+                remaining_balance,
+            },
         );
         // meter_deactivated event is emitted directly inside apply_usage if deactivated
         Ok(())
@@ -4306,7 +4404,13 @@ impl SolarGridContract {
     ///
     /// # Guards
     /// - Caller must be the contract admin.
-    /// - Maximum batch size: 50 (matches `batch_update_usage`).
+    /// - Maximum batch size: [`MAX_BATCH_SIZE`] (40) meter IDs. Batches
+    ///   above ~50 exceed the Soroban instruction limit and fail with
+    ///   resource exhaustion (Issue #1330), so larger requests are rejected
+    ///   up front with [`ContractError::BatchTooLarge`] instead. This
+    ///   contract cannot split a call across transactions — callers must
+    ///   chunk larger ID lists into sub-batches of at most
+    ///   [`MAX_BATCH_SIZE`] and submit one transaction per sub-batch.
     ///
     /// # Emits
     /// - `mtr_deact` for each meter successfully deactivated.
@@ -4319,7 +4423,7 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "batch_deactivate_meters", "contract")?;
 
         let len = meter_ids.len();
-        if len > 50 {
+        if len > MAX_BATCH_SIZE {
             return Err(ContractError::BatchTooLarge);
         }
 
@@ -4386,7 +4490,8 @@ impl SolarGridContract {
         })
     }
 
-    /// Admin-only: alias for batch_deactivate_meters (#811).
+    /// Admin-only: alias for `batch_deactivate_meters` (#811). Same
+    /// [`MAX_BATCH_SIZE`] (40) per-transaction cap applies (Issue #1330).
     pub fn batch_deactivate(
         env: Env,
         meter_ids: Vec<String>,
@@ -5072,6 +5177,7 @@ impl SolarGridContract {
     pub fn migrate_meter_v4(env: Env, meter_id: String) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
         Self::require_admin(&env)?;
+        Self::migrate_meter_entry(&env, &meter_id)?;
         Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
         Ok(())
     }
@@ -5080,7 +5186,51 @@ impl SolarGridContract {
     pub fn migrate_meter_v5(env: Env, meter_id: String) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
         Self::require_admin(&env)?;
-        Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
+        Self::migrate_meter_entry(&env, &meter_id)
+    }
+
+    /// Schema version of the meter entry as currently stored, read from the
+    /// raw field map so legacy layouts decode safely. The v0 layout has no
+    /// `version` field and reports 0.
+    fn stored_meter_version(env: &Env, key: &DataKey) -> Result<u32, ContractError> {
+        let raw: Val = env
+            .storage()
+            .persistent()
+            .get(key)
+            .ok_or(ContractError::MeterNotFound)?;
+        let fields =
+            Map::<Symbol, Val>::try_from_val(env, &raw).map_err(|_| ContractError::MeterNotFound)?;
+        match fields.get(Symbol::new(env, "version")) {
+            Some(v) => u32::try_from_val(env, &v).map_err(|_| ContractError::MeterNotFound),
+            None => Ok(0),
+        }
+    }
+
+    /// Upgrade a meter entry to the current schema (via the read-through
+    /// migration in `get_meter_or_error`) and, only if the stored schema
+    /// actually changed, emit `meter:migrated` (topic `mtr_migr`, Issue
+    /// #1331) with the real from/to versions. Note every migration entry
+    /// point upgrades straight to the current schema, so `to_version` is the
+    /// current version rather than the entry point's nominal target.
+    /// Idempotent on an already-current meter: no state change, no event.
+    fn migrate_meter_entry(env: &Env, meter_id: &String) -> Result<(), ContractError> {
+        let key = DataKey::Meter(meter_id.clone());
+        let from_version = Self::stored_meter_version(env, &key)?;
+        let meter = Self::get_meter_or_error(env, &key)?;
+        let to_version = meter.version;
+        if from_version != to_version {
+            env.storage()
+                .persistent()
+                .set(&DataKey::MeterSchemaVer(meter_id.clone()), &to_version);
+            env.events().publish(
+                (EVT_NS, symbol_short!("mtr_migr"), meter_id.clone()),
+                MeterMigrated {
+                    meter_id: meter_id.clone(),
+                    from_version,
+                    to_version,
+                },
+            );
+        }
         Ok(())
     }
     pub fn set_installation_date(env: Env, meter_id: String, installed_at: u64) -> Result<(), ContractError> {
@@ -5400,9 +5550,19 @@ impl SolarGridContract {
                     total_units = total_units.saturating_add(units);
                     total_cost = total_cost.saturating_add(cost);
 
+                    let remaining_balance: i128 = env
+                        .storage()
+                        .persistent()
+                        .get(&DataKey::MeterBalance(meter_id.clone()))
+                        .unwrap_or(0);
                     env.events().publish(
                         (EVT_NS, symbol_short!("usg_upd"), meter_id.clone()),
-                        (units, cost),
+                        UsageUpdated {
+                            meter_id: meter_id.clone(),
+                            units_consumed: units,
+                            cost,
+                            remaining_balance,
+                        },
                     );
                     // meter_deactivated event is emitted directly inside apply_usage if deactivated
                 }
@@ -6157,6 +6317,8 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "migrate_meter", "contract")?;
         // Idempotent: current-schema meters are returned unchanged, legacy
         // layouts are upgraded and persisted by the read-through migration.
+        // Emits `meter:migrated` (topic `mtr_migr`) only on an actual upgrade.
+        Self::migrate_meter_entry(&env, &meter_id)?;
         Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
         Ok(())
     }
@@ -6167,8 +6329,8 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "migrate_meter_to_v2", "contract")?;
         // Idempotent: current-schema meters are returned unchanged, legacy
         // layouts are upgraded and persisted by the read-through migration.
-        Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
-        Ok(())
+        // Emits `meter:migrated` (topic `mtr_migr`) only on an actual upgrade.
+        Self::migrate_meter_entry(&env, &meter_id)
     }
 
     /// Migrate a pre-emergency-contact v2 meter to the current v6 schema.
@@ -6178,6 +6340,8 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "migrate_meter_to_v3", "contract")?;
         // Idempotent: current-schema meters are returned unchanged, legacy
         // layouts are upgraded and persisted by the read-through migration.
+        // Emits `meter:migrated` (topic `mtr_migr`) only on an actual upgrade.
+        Self::migrate_meter_entry(&env, &meter_id)?;
         Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
         Ok(())
     }
@@ -6639,6 +6803,23 @@ mod tests {
                 Some(((), topics, data))
             })
             .collect()
+    }
+
+    /// Data payload of the first `(EVT_NS, action, meter_id)` event in the
+    /// most recent invocation, if any (Issue #1331 structured events).
+    fn find_event_data(env: &Env, action: Symbol, meter_id: &String) -> Option<Val> {
+        events_as_tuples(env, &env.events().all())
+            .into_iter()
+            .find(|(_, topics, _)| {
+                topics.len() >= 3
+                    && topics.get(0).map(|v| sym_eq(env, &v, EVT_NS)).unwrap_or(false)
+                    && topics.get(1).map(|v| sym_eq(env, &v, action)).unwrap_or(false)
+                    && topics
+                        .get(2)
+                        .map(|v| String::try_from_val(env, &v).ok().as_ref() == Some(meter_id))
+                        .unwrap_or(false)
+            })
+            .map(|(_, _, data)| data)
     }
 
     fn setup() -> (Env, SolarGridContractClient<'static>, Address) {
@@ -7815,6 +7996,66 @@ mod tests {
                         .unwrap_or(false)
             });
         assert!(found, "meter registered event not emitted");
+        // Structured payload (Issue #1331): meter_id + owner.
+        let data = find_event_data(&env, symbol_short!("mtr_reg"), &meter_id)
+            .expect("mtr_reg payload");
+        assert_eq!(
+            MeterRegistered::try_from_val(&env, &data).unwrap(),
+            MeterRegistered { meter_id: meter_id.clone(), owner: user }
+        );
+    }
+
+    #[test]
+    fn test_admin_transfer_propose_accept_and_emit_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let proposed_admin = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_address = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        let contract_id = env.register(SolarGridContract, (admin.clone(), token_address));
+        let client = SolarGridContractClient::new(&env, &contract_id);
+
+        client.propose_admin_transfer(&proposed_admin);
+        let proposal: AdminTransferProposal = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::AdminTransferProposal)
+                .unwrap()
+        });
+        assert_eq!(proposal.proposed_admin, proposed_admin);
+        assert_eq!(proposal.expires_at, env.ledger().timestamp() + ADMIN_TRANSFER_TTL);
+
+        client.accept_admin_transfer();
+        let all_events = env.events().all();
+        let stored_admin: Address = env.as_contract(&contract_id, || {
+            env.storage().instance().get(&ADMIN).unwrap()
+        });
+        assert_eq!(stored_admin, proposed_admin);
+
+        let emitted = events_as_tuples(&env, &all_events).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && topics.get(0).map(|v| sym_eq(&env, &v, EVT_NS)).unwrap_or(false)
+                && topics
+                    .get(1)
+                    .map(|v| Symbol::try_from_val(&env, &v).ok() == Some(Symbol::new(&env, "AdminTransferred")))
+                    .unwrap_or(false)
+        });
+        assert!(emitted, "AdminTransferred event not emitted: {:?}", all_events.events());
+    }
+
+    #[test]
+    fn test_admin_transfer_expires_after_seven_days() {
+        let (env, client, _admin) = setup();
+        let proposed_admin = Address::generate(&env);
+        client.propose_admin_transfer(&proposed_admin);
+        env.ledger().set_timestamp(ADMIN_TRANSFER_TTL);
+        assert_eq!(
+            client.try_accept_admin_transfer(),
+            Err(Ok(ContractError::ProposalExpired))
+        );
     }
 
     #[test]
@@ -7924,6 +8165,16 @@ mod tests {
             });
         assert!(has_pmt, "payment event not emitted");
         assert!(has_actv, "mtr_actv event not emitted");
+        // Structured payload (Issue #1331): amount, plan and new_expiry.
+        let data = find_event_data(&env, symbol_short!("payment"), &meter_id)
+            .expect("payment payload");
+        let payload = PaymentReceived::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.meter_id, meter_id);
+        assert_eq!(payload.payer, user);
+        assert_eq!(payload.amount, 1_000_000_i128);
+        assert_eq!(payload.plan, PaymentPlan::Daily);
+        assert_eq!(payload.new_expiry, client.get_meter(&meter_id).expires_at);
+        assert!(payload.new_expiry > env.ledger().timestamp());
     }
 
     #[test]
@@ -7978,6 +8229,88 @@ mod tests {
             });
         assert!(has_usg, "usage event not emitted");
         assert!(has_deact, "mtr_deact event not emitted on balance drain");
+        // Structured payload (Issue #1331): units consumed + remaining balance.
+        let data = find_event_data(&env, symbol_short!("usg_upd"), &meter_id)
+            .expect("usg_upd payload");
+        assert_eq!(
+            UsageUpdated::try_from_val(&env, &data).unwrap(),
+            UsageUpdated {
+                meter_id: meter_id.clone(),
+                units_consumed: 10,
+                cost: 500,
+                remaining_balance: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn test_event_batch_register_and_batch_usage_structured_payloads() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        setup_oracle(&env, &client);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "EV_BATCH");
+        client.allowlist_add(&user);
+        client.batch_register_meters(&vec![&env, (meter_id.clone(), user.clone())]);
+        let data = find_event_data(&env, symbol_short!("mtr_reg"), &meter_id)
+            .expect("batch mtr_reg payload");
+        assert_eq!(
+            MeterRegistered::try_from_val(&env, &data).unwrap(),
+            MeterRegistered { meter_id: meter_id.clone(), owner: user.clone() }
+        );
+
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        token_admin_client.mint(&user, &1_000_i128);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::UsageBased, &None);
+        client.batch_update_usage(&vec![&env, (meter_id.clone(), 3_u64, 250_i128)]);
+        let data = find_event_data(&env, symbol_short!("usg_upd"), &meter_id)
+            .expect("batch usg_upd payload");
+        assert_eq!(
+            UsageUpdated::try_from_val(&env, &data).unwrap(),
+            UsageUpdated {
+                meter_id: meter_id.clone(),
+                units_consumed: 3,
+                cost: 250,
+                remaining_balance: 750,
+            }
+        );
+    }
+
+    #[test]
+    fn test_event_meter_migrated_emitted_only_on_actual_upgrade() {
+        let (env, client, _admin) = setup();
+        let meter_id = String::from_str(&env, "EV_MIG");
+        let owner = Address::generate(&env);
+        // v0 legacy entry (no version field) written directly to storage.
+        let legacy = LegacyMeter {
+            owner,
+            active: true,
+            balance: 5_000_i128,
+            units_used: 42,
+            plan: PaymentPlan::UsageBased,
+            last_payment: 1_000,
+            expires_at: u64::MAX,
+        };
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Meter(meter_id.clone()), &legacy);
+        });
+
+        client.migrate_meter(&meter_id);
+        let data = find_event_data(&env, symbol_short!("mtr_migr"), &meter_id)
+            .expect("mtr_migr payload");
+        let payload = MeterMigrated::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.meter_id, meter_id);
+        assert_eq!(payload.from_version, 0);
+        assert_eq!(payload.to_version, client.get_meter(&meter_id).version);
+        assert!(payload.to_version > payload.from_version);
+
+        // Idempotent re-migration of a current-schema meter emits nothing.
+        client.migrate_meter(&meter_id);
+        assert!(
+            find_event_data(&env, symbol_short!("mtr_migr"), &meter_id).is_none(),
+            "mtr_migr must not be emitted when no upgrade happens"
+        );
     }
 
     #[test]

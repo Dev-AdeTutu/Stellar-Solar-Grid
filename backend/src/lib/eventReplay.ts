@@ -19,6 +19,10 @@ export interface ReplayedMeterState {
   paymentsCount: number;
   usageEventsCount: number;
   insuranceActive?: boolean;
+  /** Stored meter schema version, from meter:migrated (mtr_migr) events. */
+  schemaVersion?: number;
+  /** Meter expiry (ledger seconds) from the latest payment:received event. */
+  expiresAt?: number;
 }
 
 export interface ReplayedContractState {
@@ -71,6 +75,7 @@ function emptyMeter(meterId: string, block: number, txHash: string): ReplayedMet
 }
 
 function parseNumericAmount(val: unknown): number {
+  if (typeof val === "bigint") return Number(val);
   if (typeof val === "number" && Number.isFinite(val)) return val;
   if (typeof val === "string") {
     const parsed = Number(val);
@@ -117,7 +122,18 @@ export function applyEventToState(state: ReplayedContractState, evt: IndexedEven
     meter.lastTxHash = evt.txHash;
 
     if (action === "mtr_reg" || action === "register") {
-      meter.owner = typeof evt.value === "string" ? evt.value : meter.owner ?? "registered_owner";
+      // Structured MeterRegistered { meter_id, owner } (Issue #1331);
+      // legacy events carried the bare owner address as a string.
+      const structuredOwner =
+        evt.value && typeof evt.value === "object" && !Array.isArray(evt.value)
+          ? (evt.value as Record<string, unknown>).owner
+          : undefined;
+      meter.owner =
+        typeof structuredOwner === "string"
+          ? structuredOwner
+          : typeof evt.value === "string"
+            ? evt.value
+            : meter.owner ?? "registered_owner";
       summary = `Meter ${subject} registered to ${meter.owner}`;
     } else if (action === "mtr_actv" || action === "activate") {
       meter.active = true;
@@ -139,15 +155,56 @@ export function applyEventToState(state: ReplayedContractState, evt: IndexedEven
       meter.paymentsCount += 1;
       state.totalRevenue += amount;
       if (Array.isArray(evt.value) && evt.value.length >= 4 && typeof evt.value[3] === "string") {
+        // Legacy positional payment tuple (payer, token, amount, plan, memo).
         meter.plan = evt.value[3];
+      } else if (evt.value && typeof evt.value === "object") {
+        // Structured PaymentReceived { amount, plan, new_expiry, ... } (#1331).
+        const obj = evt.value as Record<string, unknown>;
+        if (typeof obj.plan === "string") meter.plan = obj.plan;
+        else if (obj.plan && typeof obj.plan === "object") {
+          meter.plan = Object.keys(obj.plan)[0] ?? meter.plan;
+        }
+        const expiry = Number(obj.new_expiry);
+        if (Number.isFinite(expiry) && expiry > 0) meter.expiresAt = expiry;
       }
       summary = `Payment of ${amount} recorded for meter ${subject}`;
-    } else if (action === "usage" || action === "usage_rec" || action === "mtr_usage") {
-      const units = parseNumericAmount(evt.value);
-      meter.unitsUsed += units;
-      meter.balance = Math.max(0, meter.balance - units);
+    } else if (
+      action === "usg_upd" ||
+      action === "usage" ||
+      action === "usage_rec" ||
+      action === "mtr_usage"
+    ) {
+      // Structured UsageUpdated { units_consumed, cost, remaining_balance }
+      // (Issue #1331); legacy usg_upd was a positional (units, cost) tuple.
+      let units: number;
+      if (evt.value && typeof evt.value === "object" && !Array.isArray(evt.value)) {
+        const obj = evt.value as Record<string, unknown>;
+        units = parseNumericAmount(obj.units_consumed ?? obj.units);
+        meter.unitsUsed += units;
+        const remaining = Number(obj.remaining_balance);
+        meter.balance = Number.isFinite(remaining)
+          ? remaining
+          : Math.max(0, meter.balance - parseNumericAmount(obj.cost));
+      } else if (Array.isArray(evt.value)) {
+        units = parseNumericAmount(evt.value[0]);
+        meter.unitsUsed += units;
+        meter.balance = Math.max(0, meter.balance - parseNumericAmount(evt.value[1]));
+      } else {
+        units = parseNumericAmount(evt.value);
+        meter.unitsUsed += units;
+        meter.balance = Math.max(0, meter.balance - units);
+      }
       meter.usageEventsCount += 1;
       summary = `Usage of ${units} units recorded for meter ${subject}`;
+    } else if (action === "mtr_migr") {
+      // meter:migrated { meter_id, from_version, to_version } (Issue #1331).
+      const obj =
+        evt.value && typeof evt.value === "object"
+          ? (evt.value as Record<string, unknown>)
+          : {};
+      const toVersion = Number(obj.to_version);
+      if (Number.isFinite(toVersion)) meter.schemaVersion = toVersion;
+      summary = `Meter ${subject} migrated from schema v${obj.from_version ?? "?"} to v${obj.to_version ?? "?"}`;
     } else if (action === "plan_chg") {
       if (Array.isArray(evt.value) && evt.value.length >= 2) {
         meter.plan = String(evt.value[1]);

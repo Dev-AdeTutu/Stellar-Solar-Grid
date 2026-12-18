@@ -1264,23 +1264,33 @@ export async function handleContractEvent(
 
     switch (eventKey) {
       case "solargrid:payment": {
+        // payment:received (Issue #1331): structured PaymentReceived payload
+        // { meter_id, payer, token_address, amount, plan, new_expiry, memo }.
+        // Legacy events used a positional tuple
+        // (payer, token_address, amount, plan, memo) with no new_expiry;
+        // both shapes are accepted so historical replay keeps working.
         const data = event.value;
         let amountXlm = 0;
         let planName = "Unknown";
+        let newExpiry: string | null = null;
 
         if (data) {
           try {
-            const native = StellarSdk.scValToNative(data) as any[];
-            if (Array.isArray(native) && native.length >= 4) {
-              amountXlm = Number(native[2]) / 10_000_000;
-              const planRaw = native[3];
-              if (planRaw) {
-                if (typeof planRaw === "string") {
-                  planName = planRaw;
-                } else if (typeof planRaw === "object") {
-                  planName = Object.keys(planRaw)[0] ?? "Unknown";
-                }
+            const native = StellarSdk.scValToNative(data) as any;
+            const amountRaw = Array.isArray(native) ? native[2] : native?.amount;
+            const planRaw = Array.isArray(native) ? native[3] : native?.plan;
+            if (amountRaw !== undefined && amountRaw !== null) {
+              amountXlm = Number(amountRaw) / 10_000_000;
+            }
+            if (planRaw) {
+              if (typeof planRaw === "string") {
+                planName = planRaw;
+              } else if (typeof planRaw === "object") {
+                planName = Object.keys(planRaw)[0] ?? "Unknown";
               }
+            }
+            if (!Array.isArray(native) && native?.new_expiry !== undefined) {
+              newExpiry = String(native.new_expiry);
             }
           } catch (err) {
             logger.error("Failed to parse payment event data", { err });
@@ -1292,6 +1302,7 @@ export async function handleContractEvent(
           meterId,
           amountXlm,
           plan: planName,
+          newExpiry,
         });
 
         // Increment XLM payment volume with plan label
@@ -1327,7 +1338,12 @@ export async function handleContractEvent(
       }
 
       case "solargrid:mtr_reg": {
-        const owner = String(StellarSdk.scValToNative(event.value));
+        // meter:registered (Issue #1331): structured MeterRegistered payload
+        // { meter_id, owner }; legacy events carried the bare owner address.
+        const native = StellarSdk.scValToNative(event.value) as any;
+        const owner = String(
+          native && typeof native === "object" ? native.owner ?? "" : native,
+        );
         const meterId = subject;
         logger.info("meter_registered contract event", { meterId, owner });
         contractEventsProcessed.inc({ topic: eventKey });
@@ -1446,6 +1462,40 @@ export async function handleContractEvent(
             },
           );
         }
+        break;
+      }
+
+      case "solargrid:usg_upd": {
+        // usage:updated (Issue #1331): structured UsageUpdated payload
+        // { meter_id, units_consumed, cost, remaining_balance }; legacy
+        // events used a positional (units, cost) tuple.
+        const native = StellarSdk.scValToNative(event.value) as any;
+        const unitsConsumed = Array.isArray(native) ? native[0] : native?.units_consumed;
+        const cost = Array.isArray(native) ? native[1] : native?.cost;
+        const remainingBalance = Array.isArray(native) ? null : native?.remaining_balance;
+        logger.info("usage_updated contract event", {
+          meterId: subject,
+          unitsConsumed: unitsConsumed !== undefined ? String(unitsConsumed) : null,
+          cost: cost !== undefined ? String(cost) : null,
+          remainingBalance:
+            remainingBalance !== undefined && remainingBalance !== null
+              ? String(remainingBalance)
+              : null,
+        });
+        contractEventsProcessed.inc({ topic: eventKey });
+        break;
+      }
+
+      case "solargrid:mtr_migr": {
+        // meter:migrated (Issue #1331): structured MeterMigrated payload
+        // { meter_id, from_version, to_version }.
+        const native = StellarSdk.scValToNative(event.value) as any;
+        logger.info("meter_migrated contract event", {
+          meterId: subject,
+          fromVersion: native?.from_version !== undefined ? Number(native.from_version) : null,
+          toVersion: native?.to_version !== undefined ? Number(native.to_version) : null,
+        });
+        contractEventsProcessed.inc({ topic: eventKey });
         break;
       }
 

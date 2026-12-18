@@ -1,8 +1,42 @@
+//! Governance DAO: token-weighted / quadratic / time-weighted voting, a
+//! uniform time-lock on every executed proposal, and the DAO treasury.
+//!
+//! ## Treasury multi-sig for large spends (#1329)
+//!
+//! Treasury spends strictly above [`TREASURY_MULTISIG_THRESHOLD`] need, in
+//! addition to a passing vote and the time-lock, M-of-N approval from
+//! TreasurySigners held in the `multisig_wallet` contract. `execute_proposal`
+//! enforces this by calling `consume_treasury_spend` on the configured
+//! multisig contract; execution fails (and no funds move) until enough
+//! treasury signers have approved the exact proposal/recipient/amount, and
+//! fails closed if no multisig contract is configured at all. Spends at or
+//! below the threshold execute on the vote + time-lock alone, as before.
+//!
+//! There is no separate proposal-category type in this contract: every
+//! proposal already goes through the same vote -> queue -> time-lock ->
+//! execute path. Treasury-signer administration therefore rides that path
+//! (the "Upgrade category time-lock" of the issue) via reserved
+//! `parameter_key`s, with `treasury_recipient` carrying the address concerned
+//! and `treasury_amount` required to be 0:
+//!
+//! * `TS_MSIG` — set the multisig wallet contract address (bootstrap).
+//! * `TS_ADD` / `TS_DEL` — appoint / remove a TreasurySigner.
+//! * `TS_CFG` — set required approvals M (`parameter_value`).
+//!
+//! These take effect only inside `execute_proposal`, i.e. after quorum, a
+//! majority, and the time-lock. The multisig contract in turn only accepts
+//! signer changes authorized by this DAO contract's address, so there is no
+//! direct admin shortcut around governance.
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, Map, String, Symbol, Vec,
+    contract, contractimpl, contracttype, symbol_short, vec, Address, Env, IntoVal, Map, String,
+    Symbol, Vec,
 };
 
+/// Treasury spends strictly above this amount additionally require M-of-N
+/// TreasurySigner approval in the multisig wallet (#1329). Keep in sync
+/// with `multisig_wallet::TREASURY_MULTISIG_THRESHOLD`.
+pub const TREASURY_MULTISIG_THRESHOLD: i128 = 10_000;
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VotingMode {
@@ -71,6 +105,8 @@ pub enum DataKey {
     PlatformParam(Symbol),
     HoldSince(Address),
     Lock(Address),
+    /// Address of the multisig wallet holding TreasurySigners (#1329).
+    TreasuryMultisig,
 }
 
 #[contract]
@@ -196,6 +232,21 @@ impl GovernanceDaoContract {
         proposer.require_auth();
         let balance = Self::token_balance(env.clone(), proposer.clone());
         assert!(balance > 0, "Proposer must hold governance tokens");
+
+        // Reserved treasury-multisig administration keys (#1329): the address
+        // concerned rides in `treasury_recipient` and no funds may move.
+        if Self::is_treasury_admin_key(&parameter_key) {
+            // TS_CFG carries only a number (parameter_value); the other
+            // admin keys need the address they act on.
+            assert!(
+                parameter_key == symbol_short!("TS_CFG") || treasury_recipient.is_some(),
+                "Treasury admin proposal needs a target address"
+            );
+            assert_eq!(
+                treasury_amount, 0,
+                "Treasury admin proposal cannot disburse funds"
+            );
+        }
 
         let count: u64 = env
             .storage()
@@ -367,6 +418,12 @@ impl GovernanceDaoContract {
             &proposal.parameter_value,
         );
 
+        // Treasury-multisig administration (#1329): only reachable here,
+        // after a passing vote and the time-lock.
+        if Self::is_treasury_admin_key(&proposal.parameter_key) {
+            Self::execute_treasury_admin(&env, &proposal);
+        }
+
         // Process DAO treasury disbursement if specified
         if proposal.treasury_amount > 0 {
             let current_treasury = Self::treasury_balance(env.clone());
@@ -374,6 +431,31 @@ impl GovernanceDaoContract {
                 current_treasury >= proposal.treasury_amount,
                 "Insufficient treasury funds"
             );
+            // Large spends additionally need M-of-N TreasurySigner approval
+            // (#1329). Fail closed: no configured multisig, no large spend.
+            if proposal.treasury_amount > TREASURY_MULTISIG_THRESHOLD {
+                let multisig = Self::get_treasury_multisig(env.clone()).expect(
+                    "Treasury multisig not configured for large spend",
+                );
+                let recipient = proposal
+                    .treasury_recipient
+                    .clone()
+                    .expect("Large treasury spend needs a recipient");
+                let consumed = env.try_invoke_contract::<bool, soroban_sdk::Error>(
+                    &multisig,
+                    &Symbol::new(&env, "consume_treasury_spend"),
+                    vec![
+                        &env,
+                        proposal_id.into_val(&env),
+                        recipient.into_val(&env),
+                        proposal.treasury_amount.into_val(&env),
+                    ],
+                );
+                assert!(
+                    matches!(consumed, Ok(Ok(true))),
+                    "Large treasury spend lacks M-of-N treasury signer approval"
+                );
+            }
             env.storage().instance().set(
                 &DataKey::TreasuryBalance,
                 &(current_treasury - proposal.treasury_amount),
@@ -400,6 +482,72 @@ impl GovernanceDaoContract {
             .instance()
             .get(&DataKey::PlatformParam(key))
             .unwrap_or(0)
+    }
+
+    /// Multisig wallet contract holding the TreasurySigners, if configured
+    /// by an executed `TS_MSIG` proposal (#1329).
+    pub fn get_treasury_multisig(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::TreasuryMultisig)
+    }
+
+    /// Amount above which treasury spends need M-of-N signer approval.
+    pub fn treasury_multisig_threshold(_env: Env) -> i128 {
+        TREASURY_MULTISIG_THRESHOLD
+    }
+
+    fn is_treasury_admin_key(key: &Symbol) -> bool {
+        *key == symbol_short!("TS_MSIG")
+            || *key == symbol_short!("TS_ADD")
+            || *key == symbol_short!("TS_DEL")
+            || *key == symbol_short!("TS_CFG")
+    }
+
+    /// Apply a reserved treasury-admin proposal at execution time. Signer
+    /// changes are forwarded to the multisig wallet, which only accepts
+    /// them authorized by this contract (the governance address).
+    fn execute_treasury_admin(env: &Env, proposal: &Proposal) {
+        if proposal.parameter_key == symbol_short!("TS_CFG") {
+            let multisig = Self::get_treasury_multisig(env.clone())
+                .expect("Treasury multisig not configured");
+            assert!(
+                proposal.parameter_value > 0 && proposal.parameter_value <= u32::MAX as i128,
+                "Invalid required approvals"
+            );
+            let result = env.try_invoke_contract::<(), soroban_sdk::Error>(
+                &multisig,
+                &Symbol::new(env, "set_treasury_required_approvals"),
+                vec![env, (proposal.parameter_value as u32).into_val(env)],
+            );
+            assert!(
+                matches!(result, Ok(Ok(()))),
+                "Treasury multisig admin call failed"
+            );
+            return;
+        }
+        let target = proposal
+            .treasury_recipient
+            .clone()
+            .expect("Treasury admin proposal needs a target address");
+        if proposal.parameter_key == symbol_short!("TS_MSIG") {
+            env.storage()
+                .instance()
+                .set(&DataKey::TreasuryMultisig, &target);
+            return;
+        }
+        let multisig = Self::get_treasury_multisig(env.clone())
+            .expect("Treasury multisig not configured");
+        let function = if proposal.parameter_key == symbol_short!("TS_ADD") {
+            "add_treasury_signer"
+        } else {
+            "remove_treasury_signer"
+        };
+        let args = vec![env, target.into_val(env)];
+        let result =
+            env.try_invoke_contract::<(), soroban_sdk::Error>(&multisig, &Symbol::new(env, function), args);
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "Treasury multisig admin call failed"
+        );
     }
 
     /// Lock tokens for `duration` seconds to gain a voting boost (#1056).

@@ -306,6 +306,7 @@ export class StellarService {
       );
     }
   }
+  }
 
   /**
    * #1067 — Register a PQC public key for an ed25519 account. Called at
@@ -362,10 +363,22 @@ export class StellarService {
     return this.pqcSigningMode !== "pqc";
   }
 
-  private async waitForConfirmation(hash: string, maxAttempts = 10, pollIntervalMs = 2_000): Promise<void> {
+  /**
+   * Poll until the transaction confirms; resolves with the contract call's
+   * return value (`undefined` when the RPC response carries none) so
+   * callers that need structured results (e.g. `batch_deactivate_meters`'
+   * per-meter summary, Issue #1330) can decode it.
+   */
+  private async waitForConfirmation(
+    hash: string,
+    maxAttempts = 10,
+    pollIntervalMs = 2_000,
+  ): Promise<StellarSdk.xdr.ScVal | undefined> {
     for (let i = 0; i < maxAttempts; i++) {
       const status = await this.server.getTransaction(hash);
-      if (status.status === StellarSdk.SorobanRpc.Api.GetTransactionStatus.SUCCESS) return;
+      if (status.status === StellarSdk.SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+        return (status as any).returnValue as StellarSdk.xdr.ScVal | undefined;
+      }
       if (status.status === StellarSdk.SorobanRpc.Api.GetTransactionStatus.FAILED) {
         throw new Error(scrub(`Transaction failed: ${hash}`));
       }
@@ -374,19 +387,37 @@ export class StellarService {
     throw new Error(scrub(`Transaction timed out: ${hash}`));
   }
 
+  /** Invoke a contract method and return only the transaction hash. */
   async invoke(
     method: string,
     args: StellarSdk.xdr.ScVal[],
     maxAttempts = Number(process.env.TX_MAX_ATTEMPTS ?? 15),
     pollIntervalMs = Number(process.env.TX_POLL_INTERVAL_MS ?? 2_000),
   ): Promise<string> {
+    const { hash } = await this.invokeWithResult(method, args, maxAttempts, pollIntervalMs);
+    return hash;
+  }
+
+  /**
+   * Invoke a contract method and return the transaction hash together with
+   * the call's return value (Issue #1330: `batch_deactivate_meters` returns
+   * a per-meter summary the backend aggregates across chunked
+   * transactions). `returnValue` is `undefined` if the RPC confirmation
+   * response does not carry one.
+   */
+  async invokeWithResult(
+    method: string,
+    args: StellarSdk.xdr.ScVal[],
+    maxAttempts = Number(process.env.TX_MAX_ATTEMPTS ?? 15),
+    pollIntervalMs = Number(process.env.TX_POLL_INTERVAL_MS ?? 2_000),
+  ): Promise<{ hash: string; returnValue: StellarSdk.xdr.ScVal | undefined }> {
     const requestId = getReqId();
     logger.debug({ method, requestId }, "Stellar invoke");
     return tracer.startActiveSpan(`stellar.invoke ${method}`, async (span) => {
       span.setAttribute("stellar.method", method);
       span.setAttribute("stellar.op", "invoke");
       try {
-        const hash = await withRpcBreaker(async () => {
+        const result = await withRpcBreaker(async () => {
           const account = await this.server.getAccount(this.adminKeypair.publicKey());
           const contract = new StellarSdk.Contract(this.contractId);
 
@@ -427,12 +458,12 @@ export class StellarService {
           const sendResult = await this.server.sendTransaction(assembled);
           const sentHash = (sendResult as any).hash;
 
-          await this.waitForConfirmation(sentHash, maxAttempts, pollIntervalMs);
-          return sentHash;
+          const returnValue = await this.waitForConfirmation(sentHash, maxAttempts, pollIntervalMs);
+          return { hash: sentHash, returnValue };
         });
         contractCalls.inc({ method, status: "success" });
         span.setStatus({ code: SpanStatusCode.OK });
-        return hash;
+        return result;
       } catch (err: any) {
         contractCalls.inc({ method, status: "error" });
         span.recordException(err);
