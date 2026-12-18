@@ -37,6 +37,14 @@ import { getBatteryStats } from "../lib/batteryStats.js";
 import { getEdgeStatus } from "../lib/edgeComputing.js";
 import { getTamperHistory } from "../lib/tamperDetection.js";
 import { filterMeters, paginateMeters, parseMeterPagination, buildMeterListPage } from "../lib/meterList.js";
+import {
+  calculateCoOwnerBalance,
+  accruedCostShare,
+  requiredSettlementForTransfer,
+  evaluateTransferSettlement,
+  buildOwnershipTransferredEvent,
+  type OwnershipTransferredEvent,
+} from "../lib/coOwnershipBalance.js";
 
 const FALLBACK_LOW_BALANCE_THRESHOLD = Number(process.env.LOW_BALANCE_THRESHOLD ?? 1_000_000);
 
@@ -79,6 +87,12 @@ const TransferShareSchema = z.object({
   from: StellarAddressSchema,
   to: StellarAddressSchema,
   share_bps: ShareBpsSchema,
+  // Issue #1326: seller settles outstanding pro-rata balance (stroops), or
+  // the buyer explicitly assumes that debt, before the transfer completes.
+  settlement_amount_stroops: z
+    .union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)])
+    .optional(),
+  buyer_assumes_debt: z.boolean().optional(),
 });
 
 type Shareholder = { address: string; share_bps: number };
@@ -98,6 +112,64 @@ function getShareholders(meterId: string): Shareholder[] {
 
 function totalAllocatedBps(shareholders: Shareholder[]): number {
   return shareholders.reduce((sum, s) => sum + s.share_bps, 0);
+}
+
+// ── Co-owner balances / debt settlement (Issue #1326) ─────────────────────
+// Process-local ledgers mirroring coOwnershipStore: amounts each address has
+// settled, debt each buyer has assumed, and emitted transfer events.
+const settledStore = new Map<string, Map<string, bigint>>();
+const assumedDebtStore = new Map<string, Map<string, bigint>>();
+const accruedBaselineStore = new Map<string, Map<string, bigint>>();
+const ownershipTransferEvents: OwnershipTransferredEvent[] = [];
+
+function ledgerAmount(store: Map<string, Map<string, bigint>>, meterId: string, address: string): bigint {
+  return store.get(meterId)?.get(address) ?? 0n;
+}
+
+function addLedgerAmount(
+  store: Map<string, Map<string, bigint>>,
+  meterId: string,
+  address: string,
+  amount: bigint,
+): void {
+  if (amount === 0n) return;
+  const byAddress = store.get(meterId) ?? new Map<string, bigint>();
+  byAddress.set(address, (byAddress.get(address) ?? 0n) + amount);
+  store.set(meterId, byAddress);
+}
+
+/** Sum of recorded usage-event costs (stroops) accumulated for a meter. */
+function accumulatedCostStroops(meterId: string): bigint {
+  let total = 0n;
+  let page = 1;
+  for (;;) {
+    const history = getUsageHistory(meterId, page, 10_000);
+    for (const event of history.events) {
+      try {
+        total += BigInt(event.cost);
+      } catch {
+        // Skip malformed legacy cost values rather than failing the balance.
+      }
+    }
+    if (!history.hasMore) return total;
+    page += 1;
+  }
+}
+
+function coOwnerBalance(meterId: string, address: string, shareBps: number) {
+  return calculateCoOwnerBalance({
+    accumulatedCostStroops: accumulatedCostStroops(meterId),
+    shareBps,
+    assumedDebtStroops: ledgerAmount(assumedDebtStore, meterId, address),
+    settledStroops: ledgerAmount(settledStore, meterId, address),
+    accruedBaselineStroops: ledgerAmount(accruedBaselineStore, meterId, address),
+  });
+}
+
+export function getOwnershipTransferEvents(meterId?: string): OwnershipTransferredEvent[] {
+  return meterId
+    ? ownershipTransferEvents.filter((event) => event.meterId === meterId)
+    : [...ownershipTransferEvents];
 }
 
 export function createMeterRouter(stellar: StellarService) {
@@ -1377,6 +1449,56 @@ export function createMeterRouter(stellar: StellarService) {
     }),
   );
 
+
+  /**
+   * GET /api/meters/:id/co-owners/:address/balance — a co-owner's
+   * outstanding pro-rata balance (Issue #1326).
+   *
+   * Balance = share of accumulated usage cost + assumed debt - settled.
+   * Amounts are integer stroops returned as strings.
+   */
+  meterRouter.get(
+    "/:id/co-owners/:address/balance",
+    asyncHandler(async (req, res) => {
+      const meterId = req.params.id;
+      const address = req.params.address;
+      if (!StellarAddressSchema.safeParse(address).success) {
+        return res.status(400).json({ error: "Invalid Stellar address", code: "VALIDATION_ERROR" });
+      }
+      try {
+        await stellar.query("get_meter", [
+          StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
+        ]);
+      } catch {
+        return res.status(404).json({ error: "Meter not found", code: "NOT_FOUND" });
+      }
+
+      const shareholder = getShareholders(meterId).find((entry) => entry.address === address);
+      const assumed = ledgerAmount(assumedDebtStore, meterId, address);
+      if (!shareholder && assumed === 0n && ledgerAmount(settledStore, meterId, address) === 0n) {
+        return res.status(404).json({
+          error: "Address is not a co-owner of this meter",
+          code: "SHAREHOLDER_NOT_FOUND",
+        });
+      }
+
+      const shareBps = shareholder?.share_bps ?? 0;
+      const balance = coOwnerBalance(meterId, address, shareBps);
+      return res.json({
+        meter_id: meterId,
+        address,
+        share_bps: shareBps,
+        share_percent: shareBps / 100,
+        accumulated_cost_stroops: balance.accumulatedCostStroops.toString(),
+        accrued_cost_share_stroops: balance.accruedCostShareStroops.toString(),
+        assumed_debt_stroops: balance.assumedDebtStroops.toString(),
+        settled_stroops: balance.settledStroops.toString(),
+        outstanding_balance_stroops: balance.outstandingBalanceStroops.toString(),
+        has_outstanding_balance: balance.outstandingBalanceStroops > 0n,
+      });
+    }),
+  );
+
   /**
    * POST /api/meters/:id/shareholders — add a co-owner with a share (Issue #1061).
    *
@@ -1425,6 +1547,13 @@ export function createMeterRouter(stellar: StellarService) {
 
       const updated = [...shareholders, { address, share_bps }];
       coOwnershipStore.set(meterId, updated);
+      // New co-owners only accrue cost-share from acquisition onwards.
+      addLedgerAmount(
+        accruedBaselineStore,
+        meterId,
+        address,
+        accruedCostShare(accumulatedCostStroops(meterId), share_bps),
+      );
 
       const hash = await stellar.invoke("add_shareholder", [
         StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
@@ -1534,7 +1663,7 @@ export function createMeterRouter(stellar: StellarService) {
           details: parsed.error.issues,
         });
       }
-      const { from, to, share_bps } = parsed.data;
+      const { from, to, share_bps, settlement_amount_stroops, buyer_assumes_debt } = parsed.data;
 
       if (from === to) {
         return res.status(400).json({
@@ -1567,6 +1696,33 @@ export function createMeterRouter(stellar: StellarService) {
         });
       }
 
+      // Issue #1326: seller must settle their outstanding pro-rata balance
+      // (or the buyer must assume it) before the transfer completes.
+      const sellerBalance = coOwnerBalance(meterId, from, sender.share_bps);
+      const requiredSettlement = requiredSettlementForTransfer(
+        sellerBalance.outstandingBalanceStroops,
+        sender.share_bps,
+        share_bps,
+      );
+      const decision = evaluateTransferSettlement({
+        requiredSettlementStroops: requiredSettlement,
+        settlementAmountStroops:
+          settlement_amount_stroops === undefined ? undefined : BigInt(settlement_amount_stroops),
+        buyerAssumesDebt: buyer_assumes_debt,
+      });
+      if (!decision.allowed) {
+        return res.status(409).json({
+          error:
+            "Seller has an outstanding co-ownership balance that must be settled, or assumed by the buyer, before transfer",
+          code: "OUTSTANDING_BALANCE",
+          meter_id: meterId,
+          from,
+          to,
+          outstanding_balance_stroops: sellerBalance.outstandingBalanceStroops.toString(),
+          required_settlement_stroops: decision.requiredSettlementStroops.toString(),
+        });
+      }
+
       const updated = shareholders
         .map((s) => (s.address === from ? { ...s, share_bps: s.share_bps - share_bps } : s))
         .filter((s) => s.share_bps > 0);
@@ -1587,6 +1743,29 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(share_bps, { type: "u32" }),
       ]);
 
+      // Buyer accrues only from acquisition; seller's accrued history is
+      // preserved despite their reduced share.
+      const transferredAccrued = accruedCostShare(accumulatedCostStroops(meterId), share_bps);
+      addLedgerAmount(accruedBaselineStore, meterId, to, transferredAccrued);
+      addLedgerAmount(accruedBaselineStore, meterId, from, -transferredAccrued);
+      // Record settlement / debt assumption and emit OwnershipTransferred.
+      if (decision.debtAssumed) {
+        addLedgerAmount(settledStore, meterId, from, decision.settledAmountStroops);
+        addLedgerAmount(assumedDebtStore, meterId, to, decision.settledAmountStroops);
+      } else if (decision.settledAmountStroops > 0n) {
+        addLedgerAmount(settledStore, meterId, from, decision.settledAmountStroops);
+      }
+      const event = buildOwnershipTransferredEvent({
+        meterId,
+        oldOwner: from,
+        newOwner: to,
+        shareBps: share_bps,
+        settledAmountStroops: decision.settledAmountStroops,
+        debtAssumedByBuyer: decision.debtAssumed,
+      });
+      ownershipTransferEvents.push(event);
+      logger.info("OwnershipTransferred", { ...event });
+
       invalidateCache(`/api/meters/${meterId}`);
 
       return res.json({
@@ -1595,6 +1774,9 @@ export function createMeterRouter(stellar: StellarService) {
         from,
         to,
         share_bps,
+        settled_amount_stroops: decision.settledAmountStroops.toString(),
+        debt_assumed_by_buyer: decision.debtAssumed,
+        event,
         shareholders: updated.map((s) => ({
           address: s.address,
           share_bps: s.share_bps,
