@@ -32,15 +32,18 @@ When peak event is created:
 ### 3. Baseline Calculation
 
 For each meter, baseline consumption is calculated as:
-- Average consumption during same hours
-- Based on previous 5-7 days
-- Accounts for normal usage patterns
+- Average consumption for the event's exact time window on each of the 10 preceding days (same-hour windows, shifted back by 24 hours per day)
+- Uses only submitted usage events; pending and failed submissions are excluded
+- Usage events are stored in milli-kWh and converted to kWh for baseline and actual consumption totals
+- Missing usage on any comparison day contributes zero to the fixed 10-day average
 
 ### 4. Reward Calculation
 
 After event completes:
 - **Actual consumption** measured during event period
-- **Reduction** = Baseline - Actual
+- The recalculated baseline is compared with the previously stored baseline for that meter (or the recalculated value itself when no prior baseline exists)
+- The lower of the old and recalculated baselines is used for reward calculations to avoid over-crediting
+- **Reduction** = Conservative baseline - Actual
 - **Qualifies** if reduction ≥ 10% of baseline
 - **Reward** = Reduction (kWh) × $0.50/kWh
 
@@ -162,6 +165,33 @@ GET /api/demand-response/participation/{meterId}
   }
 }
 ```
+
+### Get Baseline Recalculation History
+
+```http
+GET /api/demand-response/{meter_id}/baseline-history
+```
+
+Returns one audit entry per meter and completed peak event, newest recalculation first. The endpoint is backed by the operational usage-event database and can be mounted independently of the legacy demand-response router.
+
+**Response:**
+```json
+{
+  "success": true,
+  "meterId": "METER_123",
+  "history": [
+    {
+      "meterId": "METER_123",
+      "peakEventId": "peak_1234567890",
+      "oldBaseline": 5.2,
+      "newBaseline": 4.9,
+      "recalculatedAt": "2024-01-15T16:00:00.000Z"
+    }
+  ]
+}
+```
+
+History writes are idempotent for `(meter_id, peak_event_id)`: rerunning event processing does not create a duplicate or replace the original audit record.
 
 ### Trigger Peak Detection (Admin)
 
@@ -339,6 +369,8 @@ The system creates three tables:
 - peak_event_id (TEXT)
 - notification_type (TEXT)
 - sent_at (INTEGER)
+
+Baseline audit history is stored in the operational usage-events database in `demand_response_baseline_history`, keyed by `(meter_id, peak_event_id)`, with the old baseline, new baseline, and recalculation timestamp recorded for each meter/event.
 
 ## Initialization
 

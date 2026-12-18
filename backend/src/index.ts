@@ -55,6 +55,7 @@ import { orderBookRouter, attachOrderBookWebSocket } from "./routes/orderBook.js
 import { pushSubscriptionsRouter } from "./routes/pushSubscriptions.js";
 import { solarRouter } from "./routes/solar.js";
 import { weatherRouter } from "./routes/weather.js";
+import { demandResponseBaselineHistoryRouter } from "./routes/demandResponseBaselineHistory.js";
 import { usageEventsRouter } from "./routes/usageEvents.js";
 import { analyticsRouter } from "./routes/analytics.js";
 import { createMarketAnalyticsRouter } from "./routes/marketAnalytics.js";
@@ -286,6 +287,7 @@ app.use("/api/email-notifications", emailNotificationsRouter);
 app.use("/api/solar", solarRouter);
 app.use("/api/weather", weatherRouter);
 app.use("/api/usage-events", usageEventsRouter);
+app.use("/api/demand-response", demandResponseBaselineHistoryRouter);
 app.use("/api/usage", usageRouter);
 app.use("/api/analytics/market", createMarketAnalyticsRouter(initUsageEventStore));
 app.use("/api/analytics", analyticsRouter);

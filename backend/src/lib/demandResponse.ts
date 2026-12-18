@@ -6,6 +6,11 @@
 import Database from 'better-sqlite3';
 import { logger } from './logger.js';
 import { sendPushNotification } from './pushNotifications.js';
+import { db as usageEventsDb } from './usageEvents.js';
+import {
+  getPreviousBaseline,
+  recordBaselineHistory
+} from './demandResponseBaselineHistory.js';
 
 export interface PeakEvent {
   id: string;
@@ -336,27 +341,31 @@ export async function notifyUsers(peakEventId: string): Promise<number> {
  */
 export function calculateBaseline(meterId: string, peakEvent: PeakEvent): number {
   try {
-    // Get average consumption for same hours on previous 5 days
-    const startHour = peakEvent.startTime.getHours();
-    const duration = (peakEvent.endTime.getTime() - peakEvent.startTime.getTime()) / (1000 * 60 * 60);
-    
-    const result = db.prepare(`
-      SELECT AVG(energy_kwh) as avg_consumption
+    // Compare the event window with the corresponding window on each of the
+    // preceding ten days. Missing days contribute zero, keeping the average
+    // over a fixed ten-day baseline period.
+    const usageDb = usageEventsDb();
+    const eventStart = peakEvent.startTime.getTime();
+    const eventEnd = peakEvent.endTime.getTime();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const sumWindow = usageDb.prepare(`
+      SELECT COALESCE(SUM(units), 0) AS units
       FROM usage_events
       WHERE meter_id = ?
-      AND timestamp >= ?
-      AND timestamp < ?
-      AND strftime('%H', datetime(timestamp/1000, 'unixepoch')) >= ?
-      AND strftime('%H', datetime(timestamp/1000, 'unixepoch')) < ?
-    `).get(
-      meterId,
-      peakEvent.startTime.getTime() - 7 * 24 * 60 * 60 * 1000,
-      peakEvent.startTime.getTime(),
-      startHour.toString(),
-      (startHour + duration).toString()
-    ) as { avg_consumption: number | null };
+        AND status = 'submitted'
+        AND received_at >= ?
+        AND received_at < ?
+    `);
 
-    return result?.avg_consumption || 0;
+    let totalUnits = 0;
+    for (let daysAgo = 1; daysAgo <= 10; daysAgo++) {
+      const start = new Date(eventStart - daysAgo * dayMs).toISOString();
+      const end = new Date(eventEnd - daysAgo * dayMs).toISOString();
+      const result = sumWindow.get(meterId, start, end) as { units: number };
+      totalUnits += Number(result?.units ?? 0);
+    }
+
+    return totalUnits / 10 / 1000; // usage_events.units are milli-kWh
   } catch (error) {
     logger.error('Error calculating baseline', { meterId, error });
     return 0;
@@ -372,19 +381,20 @@ export function calculateActualConsumption(
   endTime: Date
 ): number {
   try {
-    const result = db.prepare(`
-      SELECT SUM(energy_kwh) as total_consumption
+    const result = usageEventsDb().prepare(`
+      SELECT COALESCE(SUM(units), 0) as total_units
       FROM usage_events
       WHERE meter_id = ?
-      AND timestamp >= ?
-      AND timestamp <= ?
+        AND status = 'submitted'
+        AND received_at >= ?
+        AND received_at < ?
     `).get(
       meterId,
-      startTime.getTime(),
-      endTime.getTime()
-    ) as { total_consumption: number | null };
+      startTime.toISOString(),
+      endTime.toISOString()
+    ) as { total_units: number };
 
-    return result?.total_consumption || 0;
+    return Number(result?.total_units ?? 0) / 1000; // milli-kWh to kWh
   } catch (error) {
     logger.error('Error calculating actual consumption', { meterId, error });
     return 0;
@@ -437,7 +447,29 @@ export function processParticipation(peakEventId: string): ParticipantData[] {
     const participants: ParticipantData[] = [];
 
     for (const meter of meters) {
-      const baseline = calculateBaseline(meter.meter_id, event);
+      const recalculatedBaseline = calculateBaseline(meter.meter_id, event);
+      const auditedBaseline = getPreviousBaseline(meter.meter_id, peakEventId);
+      const priorParticipation = auditedBaseline === null
+        ? db.prepare(`
+            SELECT baseline_consumption
+            FROM demand_response_participants
+            WHERE meter_id = ? AND peak_event_id <> ?
+            ORDER BY participated_at DESC
+            LIMIT 1
+          `).get(meter.meter_id, peakEventId) as { baseline_consumption: number } | undefined
+        : undefined;
+      const previousBaseline = auditedBaseline ??
+        (priorParticipation ? Number(priorParticipation.baseline_consumption) : null);
+      // With no prior audit value, both compared values are the first baseline.
+      const oldBaseline = previousBaseline ?? recalculatedBaseline;
+      const baseline = Math.min(oldBaseline, recalculatedBaseline);
+      recordBaselineHistory({
+        meterId: meter.meter_id,
+        peakEventId,
+        oldBaseline,
+        newBaseline: recalculatedBaseline,
+        recalculatedAt: new Date().toISOString()
+      });
       const actual = calculateActualConsumption(
         meter.meter_id,
         event.startTime,
