@@ -70,7 +70,7 @@ For local development setup and contributing guidelines, please refer to the [Co
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) + `wasm32-unknown-unknown` target
+- [Rust](https://rustup.rs/) + `wasm32v1-none` target
 - [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli)
 - Node.js >= 18
 - [Freighter Wallet](https://freighter.app/) (browser extension)
@@ -130,6 +130,17 @@ docker compose --profile observability up --build
 
 - **Prometheus** scrapes the backend metrics endpoint (`GET /metrics`) every 15 seconds via `infra/prometheus.yml`, and is accessible at `http://localhost:9090`.
 - **Grafana** is preconfigured with the Prometheus datasource and is accessible at `http://localhost:3000` (default credentials: `admin` / `admin`). It features dashboard panels for MQTT messages/min, contract calls by method/status, and error rates.
+
+#### Per-meter energy consumption metrics
+
+The backend exposes a Prometheus gauge for energy consumption per meter:
+
+- `solargrid_meter_units_consumed_total{meter_id}` — cumulative energy units consumed by the given meter. It is updated on every successful `batch_update_usage` call, so it reflects the same usage the IoT Bridge reports on-chain.
+
+Two Grafana panels visualize this metric:
+
+- **Consumption by Meter (last 24h)** — a bar chart (or heatmap) breaking down consumption per `meter_id` over the last 24 hours.
+- **Fleet Consumption Rate (kWh/min)** — a time-series line showing the aggregate consumption rate across all meters, derived from the per-meter gauge.
 
 #### `/metrics` — intentionally public (closes #537)
 
@@ -250,7 +261,8 @@ The `Meter` struct carries a `version: u32` field (currently `1`). When the stru
    make migrate-all CONTRACT_ID=<id> ADMIN_SECRET_KEY=<key> NETWORK=testnet
    ```
 
-   The script calls `get_all_meters` to fetch every registered meter ID, then
+   The script pages through `get_all_meters(offset, limit)` (page size 50,
+   following `has_more`) to fetch every registered meter ID, then
    calls `migrate_meter(meter_id)` for each one, logging per-meter
    success/failure and printing a final summary.  Exit code is `0` only when
    all meters succeed, so it integrates cleanly into CI pipelines.
@@ -288,3 +300,8 @@ Deployed on Stellar Testnet. Switch to Mainnet for production.
 ## License
 
 MIT
+
+## Handsoff notes
+
+<!-- handsoff-issue-908 -->
+- #908: Create Energy Community Marketplace
