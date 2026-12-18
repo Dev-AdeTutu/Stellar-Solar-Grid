@@ -152,6 +152,7 @@ import { startFederatedCoordinator, stopFederatedCoordinator } from "./lib/feder
 // Climate risk assessment
 import { climateRiskRouter } from "./routes/climateRisk.js";
 import { lakeRouter, adminLakeRouter } from "./routes/lake.js";
+import { adminAuditRouter } from "./routes/adminAudit.js";
 
 // â”€â”€ Rate-limit config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Closes #539: all env-var parsing lives in config/rateLimits.ts; this file
@@ -244,6 +245,7 @@ function isOutdated(version: string): boolean {
 
 app.use("/api/admin", writeLimiter, adminLoginRouter);
 app.use("/api/admin", adminLakeRouter);
+app.use("/api/admin", adminAuditRouter);
 app.use("/api/meters/map", meterMapRouter);
 app.use("/api/keys", writeLimiter, apiKeysRouter);
 app.use("/api/meters", meterHealthRouter);

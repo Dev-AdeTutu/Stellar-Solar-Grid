@@ -4,6 +4,7 @@ import rateLimit from 'express-rate-limit';
 import { logger } from '../lib/logger.js';
 import { auditLog, buildAuditEntry } from '../lib/audit.js';
 import { hasTwoFactor } from '../lib/twoFactor.js';
+import { recordAdminAudit } from '../lib/auditTrail.js';
 
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY;
 
@@ -101,10 +102,12 @@ export function requireAdminKey(req: Request, res: Response, next: NextFunction)
   if (hasValidSessionToken(req) || (provided === ADMIN_API_KEY && !hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin'))) {
     // Successful auth — skip the failure limiter entirely
     auditLog(buildAuditEntry(req));
+    recordAdminAudit({ actor: process.env.ADMIN_ID ?? 'admin', action: 'admin.request.authorized', resource_type: req.baseUrl || 'admin', resource_id: req.path, diff: JSON.stringify({ method: req.method }), ip: req.ip ?? null, user_agent: req.get('user-agent') ?? null });
     return next();
   }
 
   auditLog(buildAuditEntry(req));
+  recordAdminAudit({ actor: 'anonymous', action: 'admin.request.denied', resource_type: req.baseUrl || 'admin', resource_id: req.path, diff: JSON.stringify({ method: req.method }), ip: req.ip ?? null, user_agent: req.get('user-agent') ?? null });
   return res.status(401).json({ error: 'Unauthorized', code: hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin') ? 'MFA_REQUIRED' : 'UNAUTHORIZED' });
 }
 
