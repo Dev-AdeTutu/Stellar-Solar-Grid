@@ -88,6 +88,10 @@ export type ApiKeyRecord = {
   expires_at: string | null;
   revoked_at: string | null;
   last_used_at: string | null;
+  tier: "free" | "basic" | "premium" | "enterprise";
+  custom_read_limit: number | null;
+  custom_write_limit: number | null;
+  owner: string;
 };
 
 type ApiKeyRow = Omit<ApiKeyRecord, "permissions"> & { permissions: string; key_hash: string };
@@ -108,10 +112,19 @@ function db(): Database.Database {
         created_at TEXT NOT NULL,
         expires_at TEXT,
         revoked_at TEXT,
-        last_used_at TEXT
+        last_used_at TEXT,
+        tier TEXT NOT NULL DEFAULT 'free',
+        custom_read_limit INTEGER,
+        custom_write_limit INTEGER,
+        owner TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_api_keys_provider ON api_keys (provider_id);
     `);
+    const columns = new Set((_db.pragma("table_info(api_keys)") as Array<{ name: string }>).map((column) => column.name));
+    for (const [name, definition] of [["tier", "TEXT NOT NULL DEFAULT 'free'"], ["custom_read_limit", "INTEGER"], ["custom_write_limit", "INTEGER"], ["owner", "TEXT"]] as const) {
+      if (!columns.has(name)) _db.exec(`ALTER TABLE api_keys ADD COLUMN ${name} ${definition}`);
+    }
+    _db.exec("UPDATE api_keys SET owner = provider_id WHERE owner IS NULL");
   }
   return _db;
 }
@@ -145,8 +158,8 @@ export function generateApiKey(input: {
   const permissions = input.permissions?.length ? input.permissions : ["read"];
   db()
     .prepare(
-      `INSERT INTO api_keys (id, provider_id, name, key_hash, key_prefix, permissions, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO api_keys (id, provider_id, name, key_hash, key_prefix, permissions, created_at, expires_at, owner)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -157,6 +170,7 @@ export function generateApiKey(input: {
       JSON.stringify(permissions),
       now.toISOString(),
       expiresAt,
+      input.providerId,
     );
   return { key, record: getApiKey(id)! };
 }
@@ -192,4 +206,19 @@ export function validateApiKey(key: string, now = new Date()): ApiKeyRecord | un
   if (row.expires_at && new Date(row.expires_at) <= now) return undefined;
   db().prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").run(now.toISOString(), row.id);
   return toRecord({ ...row, last_used_at: now.toISOString() });
+}
+
+export type ApiKeyLimits = Pick<ApiKeyRecord, "tier" | "custom_read_limit" | "custom_write_limit">;
+
+export function updateApiKeyLimits(id: string, limits: Partial<ApiKeyLimits>): ApiKeyRecord | undefined {
+  const fields = (["tier", "custom_read_limit", "custom_write_limit"] as const).filter((field) => limits[field] !== undefined);
+  if (!fields.length) return getApiKey(id);
+  const values = fields.map((field) => limits[field]);
+  values.push(id);
+  db().prepare(`UPDATE api_keys SET ${fields.map((field) => `${field} = ?`).join(", ")} WHERE id = ?`).run(...values);
+  return getApiKey(id);
+}
+
+export function getApiKeyLimitsByPlaintext(key: string): ApiKeyLimits | undefined {
+  return db().prepare("SELECT tier, custom_read_limit, custom_write_limit FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL").get(hashApiKey(key)) as ApiKeyLimits | undefined;
 }

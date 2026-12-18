@@ -4,8 +4,11 @@ import rateLimit from 'express-rate-limit';
 import { logger } from '../lib/logger.js';
 import { auditLog, buildAuditEntry } from '../lib/audit.js';
 import { hasTwoFactor } from '../lib/twoFactor.js';
+import { getActiveAdminKeys } from '../lib/adminKeys.js';
 
-const ADMIN_API_KEY = process.env.ADMIN_API_KEY;
+function activeAdminKeys(): string[] {
+  return getActiveAdminKeys();
+}
 
 /**
  * #530 — Dedicated rate-limiter scoped exclusively to *failed* admin-auth
@@ -44,8 +47,9 @@ export const adminFailureLimiter = rateLimit({
 
 function hasValidSessionToken(req: Request): boolean {
   const auth = req.headers.authorization;
-  if (!auth?.startsWith('Bearer ') || !ADMIN_API_KEY) return false;
-  const jwtSecret = process.env.JWT_SECRET ?? ADMIN_API_KEY;
+  const keys = activeAdminKeys();
+  if (!auth?.startsWith('Bearer ') || keys.length === 0) return false;
+  const jwtSecret = process.env.JWT_SECRET ?? keys[0];
   try {
     // Issue #598: expiration must always be enforced here. `ignoreExpiration`
     // is explicitly set to `false` (rather than just omitted) so a future
@@ -66,8 +70,9 @@ function hasValidSessionToken(req: Request): boolean {
 
 function getSessionRole(req: Request): string | null {
   const auth = req.headers.authorization;
-  if (!auth?.startsWith('Bearer ') || !ADMIN_API_KEY) return null;
-  const jwtSecret = process.env.JWT_SECRET ?? ADMIN_API_KEY;
+  const keys = activeAdminKeys();
+  if (!auth?.startsWith('Bearer ') || keys.length === 0) return null;
+  const jwtSecret = process.env.JWT_SECRET ?? keys[0];
   try {
     const payload = jwt.verify(auth.slice(7), jwtSecret, {
       algorithms: ['HS256'],
@@ -92,13 +97,14 @@ function getSessionRole(req: Request): string | null {
  * subsequent requests receive 429 until the window resets.
  */
 export function requireAdminKey(req: Request, res: Response, next: NextFunction) {
-  if (!ADMIN_API_KEY) {
+  const keys = activeAdminKeys();
+  if (keys.length === 0) {
     logger.error('ADMIN_API_KEY not set — rejecting admin request');
     return res.status(503).json({ error: 'Server misconfiguration', code: 'MISCONFIGURED' });
   }
 
   const provided = req.headers['x-admin-key'];
-  if (hasValidSessionToken(req) || (provided === ADMIN_API_KEY && !hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin'))) {
+  if (hasValidSessionToken(req) || (typeof provided === 'string' && keys.includes(provided) && !hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin'))) {
     // Successful auth — skip the failure limiter entirely
     auditLog(buildAuditEntry(req));
     return next();
@@ -112,7 +118,7 @@ export function requireAdminKey(req: Request, res: Response, next: NextFunction)
 export function requireAdminOrOps(req: Request, res: Response, next: NextFunction) {
   const userRole = (req as Request & { user?: { role?: unknown } }).user?.role;
   const provided = req.headers['x-admin-key'];
-  const hasAdminKey = Boolean(ADMIN_API_KEY && provided === ADMIN_API_KEY && !hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin'));
+  const hasAdminKey = Boolean(typeof provided === 'string' && activeAdminKeys().includes(provided) && !hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin'));
   const role = hasAdminKey ? 'admin' : typeof userRole === 'string' ? userRole : getSessionRole(req);
 
   if (role === 'admin' || role === 'ops') {
