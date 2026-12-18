@@ -4,6 +4,15 @@ import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { useWalletStore } from "@/store/walletStore";
+
+const NAV_LINKS = [
+  { href: "/dashboard/user", label: "My Meter" },
+  { href: "/pay", label: "Pay" },
+  { href: "/dashboard/provider", label: "Provider" },
+  { href: "/history", label: "History" },
+  { href: "/marketplace", label: "Algos" },
+  { href: "/admin/batch", label: "Batch" },
+];
 import { WalletConnectButton } from "@/components/WalletConnectButton";
 import { NetworkMismatchBanner } from "@/components/NetworkMismatchBanner";
 import { useLocale, type Locale, LOCALE_OPTIONS } from "@/components/I18nProvider";
@@ -18,15 +27,35 @@ export default function Navbar() {
 
   const NAV_LINKS = [
     { href: "/dashboard/user", label: t("myMeter") },
+    { href: "/multisig", label: t("multisig") },
     { href: "/pay", label: t("pay") },
     { href: "/dashboard/provider", label: t("provider") },
     { href: "/history", label: t("history") },
+    { href: "/analytics", label: t("analytics") },
+    { href: "/resilience", label: t("resilience") },
+    { href: "/privacy", label: t("privacy") },
+    { href: "/support", label: "Support" },
+    { href: "/bills", label: t("bills") },
+    { href: "/communities", label: t("communities") },
+    { href: "/competitions", label: t("competitions") },
+    { href: "/achievements", label: "Achievements" },
+    { href: "/simulator", label: "Practice trading" },
+    { href: "/smart-home", label: t("smartHome") },
+    { href: "/backtest", label: "Backtest" },
+    { href: "/widget", label: "Widget" },
+    { href: "/market-analytics", label: "Market Analytics" },
+    { href: "/asset-info", label: "Asset Info" },
+    { href: "/sms-preferences", label: "SMS Alerts" },
+    { href: "/leases", label: "Meter leasing" },
+    { href: "/compliance", label: "Compliance" },
+    { href: "/recs", label: "RECs" },
   ];
 
   useEffect(() => {
     const savedTheme = localStorage.getItem("theme") ?? "dark";
     setTheme(savedTheme);
     document.documentElement.setAttribute("data-theme", savedTheme);
+    document.documentElement.classList.toggle("dark", savedTheme === "dark");
   }, []);
 
   useEffect(() => {
@@ -43,6 +72,7 @@ export default function Navbar() {
     setTheme(next);
     localStorage.setItem("theme", next);
     document.documentElement.setAttribute("data-theme", next);
+    document.documentElement.classList.toggle("dark", next === "dark");
   }
 
   function closeMenu() {
@@ -95,7 +125,14 @@ export default function Navbar() {
               </option>
             ))}
           </select>
-          <button onClick={toggleTheme} className="text-xl" title={t("toggleTheme")} aria-label={t("toggleTheme")}>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="text-xl rounded-lg p-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-yellow"
+            title={t("toggleTheme")}
+            aria-label={t("toggleTheme")}
+            aria-pressed={theme === "dark"}
+          >
             {theme === "dark" ? "🌙" : "☀️"}
           </button>
           <WalletConnectButton />
@@ -119,7 +156,14 @@ export default function Navbar() {
               </option>
             ))}
           </select>
-          <button onClick={toggleTheme} className="text-xl" title={t("toggleTheme")} aria-label={t("toggleTheme")}>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="text-xl rounded-lg p-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-solar-yellow"
+            title={t("toggleTheme")}
+            aria-label={t("toggleTheme")}
+            aria-pressed={theme === "dark"}
+          >
             {theme === "dark" ? "🌙" : "☀️"}
           </button>
           <WalletConnectButton compact />

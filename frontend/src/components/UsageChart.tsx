@@ -16,6 +16,8 @@ export interface UsageDataPoint {
   date: string;
   /** Energy consumed in kWh. */
   units: number;
+  /** Energy exported to the grid in kWh (optional). */
+  exportUnits?: number;
   /** Cost deducted in XLM (optional). */
   cost?: number;
 }
@@ -31,21 +33,27 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Matches the "< 768px" mobile viewport described in issue #760. */
 export const MOBILE_BREAKPOINT_PX = 768;
+/** Compact phones need fewer rotated labels to keep hourly ticks readable. */
+export const NARROW_MOBILE_BREAKPOINT_PX = 375;
 
 /** True when `width` is narrower than the mobile breakpoint. */
 export function isMobileWidth(width: number): boolean {
   return width < MOBILE_BREAKPOINT_PX;
 }
 
+export function isNarrowMobileWidth(width: number): boolean {
+  return width < NARROW_MOBILE_BREAKPOINT_PX;
+}
+
 /**
  * How many x-axis ticks recharts should skip between labels. On mobile this
- * thins a dataset down to ~5 visible labels so rotated text doesn't overlap;
+ * thins a dataset down to a readable number of visible labels;
  * on desktop every tick is shown. The underlying data series is unaffected —
  * only which x-axis labels are drawn (closes #760).
  */
-export function computeXAxisTickInterval(dataLength: number, isMobile: boolean): number {
+export function computeXAxisTickInterval(dataLength: number, isMobile: boolean, maxVisibleLabels = 5): number {
   if (!isMobile) return 0;
-  return Math.max(0, Math.ceil(dataLength / 5) - 1);
+  return Math.max(0, Math.ceil(dataLength / Math.max(1, maxVisibleLabels)) - 1);
 }
 
 /**
@@ -53,21 +61,19 @@ export function computeXAxisTickInterval(dataLength: number, isMobile: boolean):
  * window.innerWidth + a resize listener rather than matchMedia so it works
  * without extra polyfills in the jsdom test environment (closes #760).
  */
-function useIsMobile(): boolean {
-  const [isMobile, setIsMobile] = useState(
-    () => typeof window !== "undefined" && isMobileWidth(window.innerWidth),
-  );
+function useViewportWidth(): number {
+  const [width, setWidth] = useState(() => typeof window === "undefined" ? 1024 : window.innerWidth);
 
   useEffect(() => {
     function handleResize() {
-      setIsMobile(isMobileWidth(window.innerWidth));
+      setWidth(window.innerWidth);
     }
     handleResize();
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
-  return isMobile;
+  return width;
 }
 
 /** True if `value` carries a time-of-day component. */
@@ -171,7 +177,7 @@ function CustomTooltip({
           <span className="text-gray-400">{point.name}:</span>
           <span className="font-medium">
             {point.value == null ? "—" : point.value}
-            {point.name.toLowerCase().includes("usage") ? " kWh" : " XLM"}
+            {point.name.toLowerCase().includes("kwh") ? " kWh" : " XLM"}
           </span>
         </p>
       ))}
@@ -223,14 +229,24 @@ function buildComparisonData(
     if (item.key >= formatDateKey(currentStart) && item.key <= formatDateKey(currentEnd)) {
       const existing = currentByDay.get(item.key);
       currentByDay.set(item.key, existing
-        ? { ...existing, units: existing.units + item.point.units, cost: (existing.cost ?? 0) + (item.point.cost ?? 0) }
+        ? {
+            ...existing,
+            units: existing.units + item.point.units,
+            exportUnits: (existing.exportUnits ?? 0) + (item.point.exportUnits ?? 0),
+            cost: (existing.cost ?? 0) + (item.point.cost ?? 0),
+          }
         : item.point);
     }
     const previousEnd = addDays(currentStart, -1);
     if (item.key >= formatDateKey(previousStart) && item.key <= formatDateKey(previousEnd)) {
       const existing = previousByDay.get(item.key);
       previousByDay.set(item.key, existing
-        ? { ...existing, units: existing.units + item.point.units, cost: (existing.cost ?? 0) + (item.point.cost ?? 0) }
+        ? {
+            ...existing,
+            units: existing.units + item.point.units,
+            exportUnits: (existing.exportUnits ?? 0) + (item.point.exportUnits ?? 0),
+            cost: (existing.cost ?? 0) + (item.point.cost ?? 0),
+          }
         : item.point);
     }
   }
@@ -244,6 +260,7 @@ function buildComparisonData(
     return {
       date: currentKey,
       units: current?.units ?? 0,
+      exportUnits: current?.exportUnits ?? 0,
       cost: current?.cost,
       previousUnits: previous?.units ?? null,
       previousCost: previous?.cost ?? null,
@@ -265,14 +282,16 @@ export function UsageChart({ data: rawData, loading = false, meterId }: UsageCha
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
   const isEmpty = !loading && data.length === 0;
-  const isMobile = useIsMobile();
+  const viewportWidth = useViewportWidth();
+  const isMobile = isMobileWidth(viewportWidth);
+  const isNarrowMobile = isNarrowMobileWidth(viewportWidth);
 
   const comparisonData = useMemo(
     () => buildComparisonData(data, period, customStart, customEnd),
     [data, period, customStart, customEnd],
   );
   const chartData = compareEnabled ? comparisonData : data;
-  const xAxisTickInterval = computeXAxisTickInterval(chartData.length, isMobile);
+  const xAxisTickInterval = computeXAxisTickInterval(chartData.length, isMobile, isNarrowMobile ? 3 : 5);
   const currentTotal = compareEnabled ? comparisonData.reduce((sum, point) => sum + point.units, 0) : data.reduce((sum, point) => sum + point.units, 0);
   const previousTotal = compareEnabled ? comparisonData.reduce((sum, point) => sum + (point.previousUnits ?? 0), 0) : 0;
   const differencePercent = previousTotal > 0 ? ((currentTotal - previousTotal) / previousTotal) * 100 : null;
@@ -288,6 +307,7 @@ export function UsageChart({ data: rawData, loading = false, meterId }: UsageCha
   const showPrevCost =
     compareEnabled &&
     comparisonData.some((point) => point.cost !== undefined || point.previousCost !== null);
+  const showExport = data.some((point) => point.exportUnits !== undefined);
 
   const chart = useMemo(
     () => (
@@ -297,13 +317,14 @@ export function UsageChart({ data: rawData, loading = false, meterId }: UsageCha
         <YAxis tick={{ fill: "#6b7280", fontSize: 11 }} axisLine={false} tickLine={false} />
         <Tooltip content={<CustomTooltip />} labelFormatter={formatTooltipLocal} />
         <Legend wrapperStyle={{ fontSize: "11px", color: "#9ca3af", paddingTop: "8px" }} />
-        <Line type="monotone" dataKey="units" name="Usage (kWh)" stroke="#F5C518" strokeWidth={2} dot={{ r: 3, fill: "#F5C518", strokeWidth: 0 }} activeDot={{ r: 5, fill: "#F5C518" }} connectNulls={false} />
+        <Line type="monotone" dataKey="units" name="Imported (kWh)" stroke="#F5C518" strokeWidth={2} dot={{ r: 3, fill: "#F5C518", strokeWidth: 0 }} activeDot={{ r: 5, fill: "#F5C518" }} connectNulls={false} />
+        {showExport && <Line type="monotone" dataKey="exportUnits" name="Exported (kWh)" stroke="#34d399" strokeWidth={2} dot={{ r: 3, fill: "#34d399", strokeWidth: 0 }} activeDot={{ r: 5, fill: "#34d399" }} connectNulls={false} />}
         {compareEnabled && <Line type="monotone" dataKey="previousUnits" name="Previous period (kWh)" stroke="#38bdf8" strokeWidth={2} strokeDasharray="5 5" dot={{ r: 2, fill: "#38bdf8", strokeWidth: 0 }} activeDot={{ r: 4, fill: "#38bdf8" }} connectNulls={false} />}
         {!compareEnabled && showCost && <Line type="monotone" dataKey="cost" name="Cost (XLM)" stroke="#818cf8" strokeWidth={2} dot={{ r: 3, fill: "#818cf8", strokeWidth: 0 }} activeDot={{ r: 5, fill: "#818cf8" }} />}
         {showPrevCost && <Line type="monotone" dataKey="cost" name="Cost (XLM)" stroke="#818cf8" strokeWidth={2} dot={{ r: 2, fill: "#818cf8", strokeWidth: 0 }} />}
       </LineChart>
     ),
-    [chartData, compareEnabled, showCost, showPrevCost],
+    [chartData, compareEnabled, showCost, showPrevCost, showExport],
   );
 
   return (
@@ -393,7 +414,8 @@ export function UsageChart({ data: rawData, loading = false, meterId }: UsageCha
                 trigger={isMobile ? "click" : "hover"}
               />
               <Legend wrapperStyle={{ fontSize: "11px", color: "#9ca3af", paddingTop: "8px" }} />
-              <Line type="monotone" dataKey="units" name="Usage (kWh)" stroke="#F5C518" strokeWidth={2} dot={{ r: 3, fill: "#F5C518", strokeWidth: 0 }} activeDot={{ r: isMobile ? 7 : 5, fill: "#F5C518" }} connectNulls={false} />
+              <Line type="monotone" dataKey="units" name="Imported (kWh)" stroke="#F5C518" strokeWidth={2} dot={{ r: 3, fill: "#F5C518", strokeWidth: 0 }} activeDot={{ r: isMobile ? 7 : 5, fill: "#F5C518" }} connectNulls={false} />
+              {data.some((point) => point.exportUnits !== undefined) && <Line type="monotone" dataKey="exportUnits" name="Exported (kWh)" stroke="#34d399" strokeWidth={2} dot={{ r: 3, fill: "#34d399", strokeWidth: 0 }} activeDot={{ r: isMobile ? 7 : 5, fill: "#34d399" }} connectNulls={false} />}
               {compareEnabled && <Line type="monotone" dataKey="previousUnits" name="Previous period (kWh)" stroke="#38bdf8" strokeWidth={2} strokeDasharray="5 5" dot={{ r: 2, fill: "#38bdf8", strokeWidth: 0 }} activeDot={{ r: isMobile ? 6 : 4, fill: "#38bdf8" }} connectNulls={false} />}
               {!compareEnabled && data.some((point) => point.cost !== undefined) && <Line type="monotone" dataKey="cost" name="Cost (XLM)" stroke="#818cf8" strokeWidth={2} dot={{ r: 3, fill: "#818cf8", strokeWidth: 0 }} activeDot={{ r: isMobile ? 7 : 5, fill: "#818cf8" }} />}
               {compareEnabled && comparisonData.some((point) => point.cost !== undefined || point.previousCost !== null) && <Line type="monotone" dataKey="cost" name="Cost (XLM)" stroke="#818cf8" strokeWidth={2} dot={{ r: 2, fill: "#818cf8", strokeWidth: 0 }} />}

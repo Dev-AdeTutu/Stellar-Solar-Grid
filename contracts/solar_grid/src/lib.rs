@@ -1172,7 +1172,6 @@ pub struct MeterMigrated {
     pub from_version: u32,
     pub to_version: u32,
 }
-
 /// Emitted (topic `emrg_stop`) when `emergency_stop_all` deactivates every
 /// currently-active meter in one call.
 #[contracttype]
@@ -5143,7 +5142,9 @@ impl SolarGridContract {
     pub fn migrate_meter_v4(env: Env, meter_id: String) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
         Self::require_admin(&env)?;
-        Self::migrate_meter_entry(&env, &meter_id)
+        Self::migrate_meter_entry(&env, &meter_id)?;
+        Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
+        Ok(())
     }
 
     /// Migrate a v5 meter to v6, defaulting installed_at to registration/last-payment time.
@@ -6282,7 +6283,9 @@ impl SolarGridContract {
         // Idempotent: current-schema meters are returned unchanged, legacy
         // layouts are upgraded and persisted by the read-through migration.
         // Emits `meter:migrated` (topic `mtr_migr`) only on an actual upgrade.
-        Self::migrate_meter_entry(&env, &meter_id)
+        Self::migrate_meter_entry(&env, &meter_id)?;
+        Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
+        Ok(())
     }
 
     /// Migrate a v1 (LegacyMeterV1) entry to the current schema. Admin-only.
@@ -6303,7 +6306,9 @@ impl SolarGridContract {
         // Idempotent: current-schema meters are returned unchanged, legacy
         // layouts are upgraded and persisted by the read-through migration.
         // Emits `meter:migrated` (topic `mtr_migr`) only on an actual upgrade.
-        Self::migrate_meter_entry(&env, &meter_id)
+        Self::migrate_meter_entry(&env, &meter_id)?;
+        Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
+        Ok(())
     }
 
     // ── Issue #1065: Energy Certificate Authority ────────────────────────────
@@ -6438,6 +6443,28 @@ impl SolarGridContract {
     /// compatibility check during migration).
     pub fn is_pqc_migrated(env: Env, owner: Address) -> bool {
         quantum_crypto::is_migrated(&env, owner)
+    }
+
+    /// Issue #1327: set the ledger after which classical-only signatures
+    /// are rejected. Admin-only.
+    pub fn set_migration_deadline(env: Env, migration_deadline: u64) -> Result<(), ContractError> {
+        Self::require_not_paused(&env)?;
+        Self::require_admin_action(&env, "set_migration_deadline", "contract")?;
+        quantum_crypto::set_migration_deadline(&env, migration_deadline);
+        Ok(())
+    }
+
+    /// Issue #1327: current migration deadline ledger (0 = unset).
+    pub fn get_migration_deadline(env: Env) -> u64 {
+        quantum_crypto::get_migration_deadline(&env)
+    }
+
+    /// Issue #1327: quantum-migration status incl. percentage migrated.
+    pub fn get_quantum_migration_status(
+        env: Env,
+        total_meters: u64,
+    ) -> quantum_crypto::QuantumMigrationStatus {
+        quantum_crypto::migration_status(&env, total_meters)
     }
 
     // ── Issue #1068: Energy commons management ───────────────────────────────
@@ -7941,6 +7968,59 @@ mod tests {
         assert_eq!(
             MeterRegistered::try_from_val(&env, &data).unwrap(),
             MeterRegistered { meter_id: meter_id.clone(), owner: user }
+        );
+    }
+
+    #[test]
+    fn test_admin_transfer_propose_accept_and_emit_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let proposed_admin = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_address = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        let contract_id = env.register(SolarGridContract, (admin.clone(), token_address));
+        let client = SolarGridContractClient::new(&env, &contract_id);
+
+        client.propose_admin_transfer(&proposed_admin);
+        let proposal: AdminTransferProposal = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::AdminTransferProposal)
+                .unwrap()
+        });
+        assert_eq!(proposal.proposed_admin, proposed_admin);
+        assert_eq!(proposal.expires_at, env.ledger().timestamp() + ADMIN_TRANSFER_TTL);
+
+        client.accept_admin_transfer();
+        let all_events = env.events().all();
+        let stored_admin: Address = env.as_contract(&contract_id, || {
+            env.storage().instance().get(&ADMIN).unwrap()
+        });
+        assert_eq!(stored_admin, proposed_admin);
+
+        let emitted = events_as_tuples(&env, &all_events).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && topics.get(0).map(|v| sym_eq(&env, &v, EVT_NS)).unwrap_or(false)
+                && topics
+                    .get(1)
+                    .map(|v| Symbol::try_from_val(&env, &v).ok() == Some(Symbol::new(&env, "AdminTransferred")))
+                    .unwrap_or(false)
+        });
+        assert!(emitted, "AdminTransferred event not emitted: {:?}", all_events.events());
+    }
+
+    #[test]
+    fn test_admin_transfer_expires_after_seven_days() {
+        let (env, client, _admin) = setup();
+        let proposed_admin = Address::generate(&env);
+        client.propose_admin_transfer(&proposed_admin);
+        env.ledger().set_timestamp(ADMIN_TRANSFER_TTL);
+        assert_eq!(
+            client.try_accept_admin_transfer(),
+            Err(Ok(ContractError::ProposalExpired))
         );
     }
 

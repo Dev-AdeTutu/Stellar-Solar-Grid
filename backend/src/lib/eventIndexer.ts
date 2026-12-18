@@ -350,4 +350,3 @@ export function indexManualEvent(evt: {
 export function clearIndexedEvents(): void {
   db().exec("DELETE FROM contract_events; DELETE FROM indexer_state;");
 }
-
