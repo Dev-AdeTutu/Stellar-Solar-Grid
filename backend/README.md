@@ -156,3 +156,14 @@ config (compared by canonical SHA-256 hash) is stored as a new immutable version
 
 The frontend `MeterConfigManager` component lists versions and triggers restores.
 Tests: `tests/meter-config-pricing-anon.integration.test.ts`.
+
+## Deployment security: admin API-key rotation
+
+Admin keys support a comma-separated rotation window of at most two active keys.
+
+1. Set `ADMIN_API_KEY=old-key,new-key` in the deployment environment and reload the configuration. Both keys are accepted during the transition.
+2. Using the retained/new key, call `POST /api/admin/keys/rotate` with the `X-Admin-Key` header. The oldest active key is removed without restarting the service.
+3. Verify that the old key is rejected and the retained key still authorizes an admin request.
+4. Set `ADMIN_NOTIFICATION_EMAIL` to receive a rotation notification. Configure the backend mail provider before relying on email delivery; audit events are emitted regardless.
+
+Never commit either key to source control or leave the old key in deployment configuration after rotation.
