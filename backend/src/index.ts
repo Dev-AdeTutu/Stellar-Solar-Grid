@@ -158,6 +158,7 @@ import { startFederatedCoordinator, stopFederatedCoordinator } from "./lib/feder
 import { climateRiskRouter } from "./routes/climateRisk.js";
 import { lakeRouter, adminLakeRouter } from "./routes/lake.js";
 import { adminAuditRouter } from "./routes/adminAudit.js";
+import { quantumMigrationRouter } from "./routes/quantumMigration.js";
 
 // â”€â”€ Rate-limit config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Closes #539: all env-var parsing lives in config/rateLimits.ts; this file
@@ -251,6 +252,8 @@ function isOutdated(version: string): boolean {
 app.use("/api/admin", writeLimiter, adminLoginRouter);
 app.use("/api/admin", adminLakeRouter);
 app.use("/api/admin", adminAuditRouter);
+// #1327: quantum-migration status for existing meters
+app.use("/api/admin", quantumMigrationRouter(stellarService));
 app.use("/api/admin", writeLimiter, adminKeysRouter);
 app.use("/api/meters/map", meterMapRouter);
 app.use("/api/keys", writeLimiter, apiKeysRouter);

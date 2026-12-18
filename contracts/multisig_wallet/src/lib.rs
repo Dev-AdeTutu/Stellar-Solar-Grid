@@ -57,7 +57,6 @@ pub const TREASURY_MULTISIG_THRESHOLD: i128 = 10_000;
 
 /// Default M in the M-of-N treasury approval requirement.
 pub const DEFAULT_TREASURY_REQUIRED_APPROVALS: u32 = 2;
-
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -203,7 +202,6 @@ pub struct TreasurySpendExecuted {
     pub dao_proposal_id: u64,
     pub amount: i128,
 }
-
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
@@ -305,7 +303,6 @@ fn load_treasury_spend(env: &Env, spend_id: u64) -> Result<TreasurySpend, Wallet
         .get(&DataKey::TreasurySpend(spend_id))
         .ok_or(WalletError::TreasurySpendNotFound)
 }
-
 #[contractimpl]
 impl MultisigWallet {
     /// Deploy the wallet with its initial signer set and approval threshold.
