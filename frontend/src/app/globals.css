@@ -12,6 +12,9 @@
   --color-button-text-on-accent: #0f1419;
 }
 
+/* Dark theme variables apply for both the class-based toggle (:root.dark,
+   used by Tailwind's darkMode: 'class') and the legacy data-theme attribute. */
+:root.dark,
 :root[data-theme='dark'] {
   --color-bg-primary: #0d1b2a;
   --color-bg-card: #1c2b3a;
@@ -20,6 +23,7 @@
   --color-border: rgba(255, 255, 255, 0.08);
   --color-skeleton-base: #1c2b3a;
   --color-skeleton-highlight: #243447;
+  color-scheme: dark;
 }
 
 :root[data-theme='light'] {
@@ -30,6 +34,19 @@
   --color-border: rgba(15, 23, 42, 0.1);
   --color-skeleton-base: #e2e8f0;
   --color-skeleton-highlight: #f1f5f9;
+  color-scheme: light;
+}
+
+/* Default (light) theme variables when no theme attribute/class is set. */
+:root {
+  --color-bg-primary: #f0f4f8;
+  --color-bg-card: #ffffff;
+  --color-text-primary: #1a202c;
+  --color-text-secondary: #4a5568;
+  --color-border: rgba(15, 23, 42, 0.1);
+  --color-skeleton-base: #e2e8f0;
+  --color-skeleton-highlight: #f1f5f9;
+  color-scheme: light;
 }
 
 html {
@@ -47,6 +64,46 @@ body {
   overflow-x: hidden;
   /* Minimum usable width */
   min-width: 320px;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+/* Dark-mode base styles for elements that rely on Tailwind dark: variants.
+   Text/background pairs below meet WCAG AA (>= 4.5:1 for body text). */
+.dark body {
+  color: var(--color-text-primary);
+  background: var(--color-bg-primary);
+}
+
+.dark .card {
+  background: var(--color-bg-card);
+  border-color: var(--color-border);
+}
+
+.dark .badge {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.16);
+}
+
+.dark .collab-table th {
+  color: #9ca3af;
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+.dark .collab-table td {
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+.dark .address-truncated {
+  color: #e2e8f0;
+}
+
+.dark .copy-btn-sm {
+  color: #9ca3af;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.dark .share-label {
+  color: #9ca3af;
 }
 
 /* Larger tap targets for low-end touch devices */
@@ -123,6 +180,11 @@ input, select, textarea {
 .badge--active   { background: #22c55e; color: #fff; }
 .badge--inactive { background: #ef4444; color: #fff; }
 .badge--expired  { background: #f59e0b; color: #fff; }
+
+/* Dark-mode badge contrast: keep white text on darker, AA-compliant fills. */
+.dark .badge--active   { background: #15803d; color: #fff; }
+.dark .badge--inactive { background: #b91c1c; color: #fff; }
+.dark .badge--expired  { background: #b45309; color: #fff; }
 
 /* ── CollaboratorTable ───────────────────────────────────────────────────── */
 .collab-table {
@@ -212,6 +274,18 @@ input, select, textarea {
     display: none !important;
   }
 
+  /* Force light theme variables when printing, even in dark mode */
+  :root,
+  :root.dark,
+  :root[data-theme='dark'] {
+    --color-bg-primary: #ffffff;
+    --color-bg-card: #ffffff;
+    --color-text-primary: #000000;
+    --color-text-secondary: #333333;
+    --color-border: #333333;
+    color-scheme: light;
+  }
+
   body {
     background: white !important;
     color: black !important;
@@ -248,4 +322,27 @@ input, select, textarea {
   .print-report .text-red-400 {
     color: black !important;
   }
+}
+
+/* ── RTL support (#894) ─────────────────────────────────────────────────── */
+[dir="rtl"] body {
+  text-align: right;
+}
+[dir="rtl"] .text-left {
+  text-align: right;
+}
+[dir="rtl"] .text-right {
+  text-align: left;
+}
+[dir="rtl"] .ml-auto {
+  margin-left: 0;
+  margin-right: auto;
+}
+[dir="rtl"] .mr-auto {
+  margin-right: 0;
+  margin-left: auto;
+}
+[dir="rtl"] .space-x-2 > * + *,
+[dir="rtl"] .space-x-4 > * + * {
+  --tw-space-x-reverse: 1;
 }

@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 
 export type RealtimeEvent = {
-  type: "meterBalanceChanged" | "meterStatusChanged" | "paymentConfirmed" | "usageUpdated";
+  type: "meterBalanceChanged" | "meterStatusChanged" | "paymentConfirmed" | "usageUpdated" | "vppCapacityUpdated";
   key: string;
   payload: Record<string, unknown>;
 };

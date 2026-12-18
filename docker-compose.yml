@@ -33,10 +33,10 @@ services:
     networks:
       - app-network
     healthcheck:
-      test: [CMD, mosquitto_sub, -t, $$SYS/#, -C, 1, -i, hc, -W, 3]
-      interval: 10s
-      timeout: 5s
-      retries: 3
+      test: [CMD, mosquitto_sub, -C, 1, -t, healthcheck, --timeout, 2]
+      interval: 5s
+      timeout: 3s
+      retries: 5
       start_period: 5s
 
   backend:

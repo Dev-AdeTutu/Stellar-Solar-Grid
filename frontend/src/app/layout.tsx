@@ -5,7 +5,10 @@ import { OfflineBanner } from "@/components/OfflineBanner";
 import { ServiceWorkerRegister } from "@/components/ServiceWorkerRegister";
 import { I18nProvider } from "@/components/I18nProvider";
 import { ContractPauseBanner } from "@/components/ContractPauseBanner";
+import { MaintenanceBanner } from "@/components/MaintenanceBanner";
 import { Footer } from "@/components/Footer";
+import { WidgetSync } from "@/components/WidgetSync";
+import ChatWidget from "@/components/ChatWidget";
 import { branding, brandingCssVars } from "@/lib/branding";
 import "./globals.css";
 
@@ -29,6 +32,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               try {
                 const saved = localStorage.getItem('theme') || 'dark';
                 document.documentElement.setAttribute('data-theme', saved);
+                if (saved === 'dark') {
+                  document.documentElement.classList.add('dark');
+                } else {
+                  document.documentElement.classList.remove('dark');
+                }
               } catch (e) {}
             `,
           }}
@@ -39,14 +47,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           Skip to main content
         </a>
         <ErrorBoundary>
-          <ToastProvider>
-            <ServiceWorkerRegister />
-            <OfflineBanner />
-            {children}
-          </ToastProvider>
           <I18nProvider>
+            <ServiceWorkerRegister />
+            <WidgetSync />
+            <OfflineBanner />
             <ContractPauseBanner />
-            <ToastProvider>{children}</ToastProvider>
+            <ToastProvider>{children}<ChatWidget /></ToastProvider>
             <Footer />
           </I18nProvider>
         </ErrorBoundary>

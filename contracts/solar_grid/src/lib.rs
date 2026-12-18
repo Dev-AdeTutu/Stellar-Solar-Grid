@@ -6319,6 +6319,27 @@ impl SolarGridContract {
         quantum_crypto::is_migrated(&env, owner)
     }
 
+    /// Issue #1327: set the ledger after which classical-only signatures
+    /// are rejected. Admin-only.
+    pub fn set_migration_deadline(env: Env, migration_deadline: u64) -> Result<(), ContractError> {
+        Self::require_not_paused(&env)?;
+        Self::require_admin_action(&env, "set_migration_deadline", "contract")?;
+        quantum_crypto::set_migration_deadline(&env, migration_deadline);
+        Ok(())
+    }
+
+    /// Issue #1327: current migration deadline ledger (0 = unset).
+    pub fn get_migration_deadline(env: Env) -> u64 {
+        quantum_crypto::get_migration_deadline(&env)
+    }
+
+    /// Issue #1327: quantum-migration status incl. percentage migrated.
+    pub fn get_quantum_migration_status(
+        env: Env,
+        total_meters: u64,
+    ) -> quantum_crypto::QuantumMigrationStatus {
+        quantum_crypto::migration_status(&env, total_meters)
+    }
     // ── Issue #1068: Energy commons management ───────────────────────────────
 
     /// Define a shared community energy resource and its boundaries.

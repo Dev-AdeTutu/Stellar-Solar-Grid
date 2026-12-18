@@ -22,6 +22,33 @@ vi.mock("../src/lib/stellar", () => ({
 
 import { webhookRouter } from "../src/routes/webhooks";
 import { registerWebhook, getWebhookUrls } from "../src/lib/webhookRegistry";
+import { stellarService } from "../src/lib/stellar";
+
+describe("webhookRouter - POST /api/webhooks/sms-payment validation", () => {
+  it("rejects an empty body with 400 before signature verification or payment", () => {
+    const route = webhookRouter.stack.find(
+      (layer: any) => layer.route?.path === "/sms-payment" && layer.route?.methods.post
+    )?.route;
+    const validationMiddleware = route?.stack[0]?.handle;
+    const status = vi.fn().mockReturnThis();
+    const json = vi.fn().mockReturnThis();
+    const next = vi.fn();
+
+    expect(validationMiddleware).toBeDefined();
+    validationMiddleware(
+      { body: {}, headers: {}, rawBody: Buffer.alloc(0) },
+      { status, json },
+      next
+    );
+
+    expect(status).toHaveBeenCalledWith(400);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "VALIDATION_ERROR" })
+    );
+    expect(next).not.toHaveBeenCalled();
+    expect(stellarService.invoke).not.toHaveBeenCalled();
+  });
+});
 
 describe("webhookRouter - POST /api/webhooks/low-balance auth", () => {
   let req: Partial<Request>;
@@ -132,5 +159,31 @@ describe("webhookRouter - GET /api/webhooks", () => {
       webhooks: ["https://example.com/webhook1", "https://example.com/webhook2"],
       count: 2,
     });
+  });
+});
+
+describe("verifySignature - empty body and malformed signatures (#1128)", () => {
+  it("rejects an empty body even with a signature matching the empty payload", async () => {
+    const { verifySignature } = await import("../src/routes/webhooks");
+    const crypto = await import("crypto");
+    process.env.TELECOM_WEBHOOK_SECRET = "test-secret";
+    const sig =
+      "sha256=" + crypto.createHmac("sha256", "test-secret").update(Buffer.alloc(0)).digest("hex");
+    expect(verifySignature(Buffer.alloc(0), sig)).toBe(false);
+  });
+
+  it("returns false (does not throw) for a wrong-length signature", async () => {
+    const { verifySignature } = await import("../src/routes/webhooks");
+    process.env.TELECOM_WEBHOOK_SECRET = "test-secret";
+    expect(verifySignature(Buffer.from("{}"), "sha256=abc")).toBe(false);
+  });
+
+  it("accepts a valid signature over a non-empty body", async () => {
+    const { verifySignature } = await import("../src/routes/webhooks");
+    const crypto = await import("crypto");
+    process.env.TELECOM_WEBHOOK_SECRET = "test-secret";
+    const body = Buffer.from('{"meter_id":"M1"}');
+    const sig = "sha256=" + crypto.createHmac("sha256", "test-secret").update(body).digest("hex");
+    expect(verifySignature(body, sig)).toBe(true);
   });
 });

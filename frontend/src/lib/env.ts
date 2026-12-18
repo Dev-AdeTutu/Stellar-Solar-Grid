@@ -9,6 +9,7 @@ import { z } from "zod";
  * inlined into the client bundle.
  */
 const envSchema = z.object({
+  NEXT_PUBLIC_SUPPORTED_LOCALES: z.string().default("en,es,fr,de,zh,ar,sw"),
   NEXT_PUBLIC_BACKEND_URL: z.string().url().default("http://localhost:3001"),
   NEXT_PUBLIC_API_URL: z.string().url().default("http://localhost:3001"),
   NEXT_PUBLIC_COLLAB_API_URL: z.string().url().default("http://localhost:3000/api/v1"),
@@ -47,6 +48,7 @@ const envSchema = z.object({
 
 function loadEnv() {
   const raw = {
+    NEXT_PUBLIC_SUPPORTED_LOCALES: process.env.NEXT_PUBLIC_SUPPORTED_LOCALES,
     NEXT_PUBLIC_BACKEND_URL: process.env.NEXT_PUBLIC_BACKEND_URL,
     NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL,
     NEXT_PUBLIC_COLLAB_API_URL: process.env.NEXT_PUBLIC_COLLAB_API_URL,

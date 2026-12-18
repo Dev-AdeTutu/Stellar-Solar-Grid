@@ -15,6 +15,7 @@ interface WalletState {
   connectError: string | null;
   networkError: string | null;
   isConnecting: boolean;
+  connectCancelled: boolean;
   isTransactionPending: boolean;
   lastTopUpPerMeter: Record<string, bigint>;
   connect: () => Promise<void>;
@@ -22,6 +23,8 @@ interface WalletState {
   disconnect: () => void;
   clearConnectError: () => void;
   signTransaction: (xdr: string) => Promise<string>;
+  /** SEP-43 signAuthEntry: returns the signature over the preimage's hash. */
+  signAuthEntry: (preimageXdr: string) => Promise<string>;
   recordTopUp: (meterId: string, amount: bigint) => void;
   setPendingTransaction: (isPending: boolean) => void;
 }
@@ -76,6 +79,7 @@ export const useWalletStore = create<WalletState>((set, get) => ({
   connectError: null,
   networkError: null,
   isConnecting: false,
+  connectCancelled: false,
   isTransactionPending: false,
   lastTopUpPerMeter: {},
 
@@ -86,7 +90,17 @@ export const useWalletStore = create<WalletState>((set, get) => ({
       throw new Error("Connection already in progress");
     }
 
-    set({ connectError: null, networkError: null, isConnecting: true });
+    set({ connectError: null, networkError: null, isConnecting: true, connectCancelled: false });
+
+    const CONNECTION_TIMEOUT_MS = 30_000;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        reject(new Error("Connection timeout. Wallet is locked — please unlock Freighter and try again."));
+      }, CONNECTION_TIMEOUT_MS);
+    });
+
     try {
       if (typeof window === "undefined" || !(window as any).freighter) {
         throw new Error("Freighter extension is not installed. Please install it to continue.");
@@ -130,6 +144,14 @@ export const useWalletStore = create<WalletState>((set, get) => ({
     }
   },
 
+  cancelConnect: () => {
+    set({
+      isConnecting: false,
+      connectCancelled: true,
+      connectError: null,
+    });
+  },
+
   // Issue #694: Improved disconnect with proper cleanup
   disconnect: () => {
     set({
@@ -137,6 +159,7 @@ export const useWalletStore = create<WalletState>((set, get) => ({
       kit: null,
       connectError: null,
       networkError: null,
+      connectCancelled: false,
       isTransactionPending: false,
       lastTopUpPerMeter: {},
     });
@@ -175,11 +198,19 @@ export const useWalletStore = create<WalletState>((set, get) => ({
     } finally {
       set({ isTransactionPending: false });
     }
-    const { signedTxXdr } = await kit.signTransaction(xdr, {
+  },
+
+  signAuthEntry: async (preimageXdr: string) => {
+    const { kit, address } = get();
+    if (!kit || !address) throw new Error("Wallet not connected");
+    const { signedAuthEntry } = await kit.signAuthEntry(preimageXdr, {
       address,
       networkPassphrase: env.NEXT_PUBLIC_NETWORK_PASSPHRASE,
     });
-    return signedTxXdr;
+    if (get().address !== address) {
+      throw new Error("Wallet was disconnected while signing");
+    }
+    return signedAuthEntry;
   },
 
   recordTopUp: (meterId: string, amount: bigint) => {
@@ -199,24 +230,45 @@ export const useWalletStore = create<WalletState>((set, get) => ({
 export { FREIGHTER_ID, xBullWalletId };
 
 // Issue #694: Properly handle wallet disconnection events with transaction cleanup
-if (typeof window !== "undefined" && (window as any).freighter) {
-  const handleAccountChange = (newAddress: string | null) => {
-    const state = useWalletStore.getState();
+if (typeof window !== "undefined") {
+  // Poll for freighter availability and set up listener when it's ready
+  const setupFreighterListener = () => {
+    const freighter = (window as any).freighter;
+    
+    if (freighter) {
+      const handleAccountChange = (newAddress: string | null) => {
+        const state = useWalletStore.getState();
 
-    if (!newAddress) {
-      // Account was disconnected - cleanup properly
-      state.disconnect();
-    } else if (state.address !== newAddress) {
-      // Account was changed - only update if not in a pending transaction
-      // to avoid race conditions during signing
-      if (!state.isTransactionPending) {
-        useWalletStore.setState({ address: newAddress });
-      } else {
-        // If transaction is pending, disconnect to prevent inconsistent state
-        state.disconnect();
+        if (!newAddress) {
+          // Account was disconnected - cleanup properly
+          state.disconnect();
+        } else if (state.address !== newAddress) {
+          // Account was changed - only update if not in a pending transaction
+          // to avoid race conditions during signing
+          if (!state.isTransactionPending) {
+            useWalletStore.setState({ address: newAddress });
+          } else {
+            // If transaction is pending, disconnect to prevent inconsistent state
+            state.disconnect();
+          }
+        }
+      };
+
+      // Remove existing listener if any to prevent duplicates
+      if (freighter.off) {
+        freighter.off("accountChanged", handleAccountChange);
+      }
+
+      // Add the listener
+      if (freighter.on) {
+        freighter.on("accountChanged", handleAccountChange);
       }
     }
   };
 
-  (window as any).freighter.on("accountChanged", handleAccountChange);
+  // Try to set up immediately
+  setupFreighterListener();
+
+  // Also listen for when Freighter gets loaded later
+  window.addEventListener("load", setupFreighterListener);
 }

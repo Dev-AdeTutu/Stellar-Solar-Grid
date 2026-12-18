@@ -306,6 +306,7 @@ export class StellarService {
       );
     }
   }
+  }
 
   /**
    * #1067 — Register a PQC public key for an ed25519 account. Called at
