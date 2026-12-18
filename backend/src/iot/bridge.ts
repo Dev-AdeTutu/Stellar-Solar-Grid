@@ -34,6 +34,7 @@ import {
   CONTRACT_ID,
 } from "../lib/stellar.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { publishMeterBalanceUpdated } from "../graphql/balanceEvents.js";
 import { mqttMessages, activeMeters, paymentVolume, mqttReconnectExhausted, contractEventsProcessed } from "../lib/metrics.js";
 import { recordFrequencyReading, setFrequencyRelaySender } from "../lib/frequencyRegulation.js";
 import { verifyMeterLocation } from "../lib/geofencing.js";
@@ -354,8 +355,8 @@ const MAX_BATCH_SIZE = Math.min(
 let bridgeStarted = false;
 
 const FALLBACK_LOW_BALANCE_THRESHOLD = parseInt(
-  process.env.LOW_BALANCE_THRESHOLD ?? "1000000",
-); // 0.1 XLM in stroops
+  process.env.USER_LOW_BALANCE_THRESHOLD ?? process.env.LOW_BALANCE_THRESHOLD ?? "500000",
+); // 0.05 XLM in stroops
 
 // Module-scope batch state so shutdown and flush share the same buffer
 let pending: Reading[] = [];
@@ -375,6 +376,15 @@ async function flush() {
       );
     } catch (err) {
       logger.error("Failed to persist batch usage events to local DB", { err });
+    }
+    for (const reading of batch) {
+      contractQuery("get_meter_balance", [StellarSdk.nativeToScVal(reading.meterId, { type: "symbol" })])
+        .then((value) => publishMeterBalanceUpdated({
+          meterId: reading.meterId,
+          balance: String(StellarSdk.scValToNative(value)),
+          updatedAt: new Date().toISOString(),
+        }))
+        .catch((err) => logger.warn("Failed to publish meter balance update", { meterId: reading.meterId, err }));
     }
     for (const reading of batch) {
       checkAndNotifyLowBalance(reading.meterId).catch((err) => {
@@ -971,6 +981,15 @@ function startMqttBridge() {
           );
         } catch (err) {
           logger.error("Failed to persist batch usage events to local DB", { err });
+        }
+        for (const reading of chunk) {
+          contractQuery("get_meter_balance", [StellarSdk.nativeToScVal(reading.meterId, { type: "symbol" })])
+            .then((value) => publishMeterBalanceUpdated({
+              meterId: reading.meterId,
+              balance: String(StellarSdk.scValToNative(value)),
+              updatedAt: new Date().toISOString(),
+            }))
+            .catch((err) => logger.warn("Failed to publish meter balance update", { meterId: reading.meterId, err }));
         }
       } catch (err) {
         logger.error("Batch submission error", { err, offset, chunkSize: chunk.length });

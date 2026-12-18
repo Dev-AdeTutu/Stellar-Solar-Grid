@@ -1,7 +1,9 @@
 import { Router } from "express";
 import { dataLake } from "../lake/dataLake.js";
+import { requireAdminKey } from "../middleware/adminAuth.js";
 
 export const lakeRouter = Router();
+export const adminLakeRouter = Router();
 
 const q = (req: any) => ({
   from: req.query.from as string | undefined,
@@ -48,3 +50,32 @@ lakeRouter.get("/telemetry", (req, res) => {
   });
 });
 lakeRouter.get("/summary", (req, res) => res.json(dataLake.summarize(q(req))));
+
+const MUTATING_SQL = /\b(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE|MERGE|COPY|CALL|INSTALL|LOAD|EXPORT|ATTACH|DETACH|VACUUM|PRAGMA)\b/i;
+
+/** Read-only SQL-shaped access to the Hive telemetry table for administrators. */
+adminLakeRouter.post("/lake/query", requireAdminKey, (req, res) => {
+  const started = Date.now();
+  const sql = typeof req.body?.sql === "string" ? req.body.sql.trim() : "";
+  if (!sql) return res.status(400).json({ error: "sql is required" });
+  if (!/^SELECT\b/i.test(sql) || MUTATING_SQL.test(sql)) {
+    return res.status(400).json({ error: "Only read-only SELECT queries are allowed" });
+  }
+  if (!/\bFROM\s+(?:meter_telemetry|telemetry)\b/i.test(sql)) {
+    return res.status(400).json({ error: "Queries must select from meter_telemetry" });
+  }
+
+  const rows = dataLake.query({});
+  const limitMatch = sql.match(/\bLIMIT\s+(\d+)/i);
+  const limit = Math.min(Number(limitMatch?.[1] ?? 10_000), 10_000);
+  const meterMatch = sql.match(/meter_id\s*=\s*['"]([^'"]+)['"]/i);
+  const filtered = meterMatch ? rows.filter((row) => row.meter_id === meterMatch[1]) : rows;
+  const selected = filtered.slice(0, limit);
+  return res.json({
+    rows: selected,
+    rowCount: selected.length,
+    truncated: filtered.length > selected.length,
+    executionTimeMs: Date.now() - started,
+    engine: "hive-ndjson-read-only",
+  });
+});

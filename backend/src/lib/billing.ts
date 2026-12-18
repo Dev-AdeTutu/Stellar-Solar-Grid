@@ -27,6 +27,7 @@ import { sendNotificationEmail } from "./emailNotifications.js";
 import { logger } from "./logger.js";
 import { getMemberDiscountPercent } from "./communities.js";
 import { stellarService, adminInvoke } from "./stellar.js";
+import { getLatestReceiptForMeter, getReceipt, readReceiptPdf } from "./receipts.js";
 
 const DB_PATH = process.env.BILLING_DB_PATH ?? path.resolve(process.cwd(), "data", "billing.sqlite");
 const PDF_DIR = process.env.BILLING_PDF_DIR ?? path.resolve(process.cwd(), "data", "bills");
@@ -495,20 +496,38 @@ export async function emailLowBalance(input: { meterId: string; balance: number;
   }
 }
 
-export async function emailTrade(input: { meterId: string; payer: string; amountXlm: number; transactionHash: string }): Promise<void> {
+export async function emailTrade(input: { meterId: string; payer: string; amountXlm: number; transactionHash: string; plan?: string }): Promise<void> {
   try {
     const account = getBillingAccount(input.meterId);
     if (!account?.email) return;
+    const receipt = getReceipt(input.transactionHash);
+    const pdf = readReceiptPdf(input.transactionHash);
     await sendNotificationEmail({
       to: account.email,
       event: "trades",
-      subject: `SolarGrid payment recorded for meter ${input.meterId}`,
-      text: `A payment of ${input.amountXlm} XLM was recorded for meter ${input.meterId}. Payer: ${input.payer}. Transaction: ${input.transactionHash}`,
-      html: `<h1>Payment recorded</h1><p>A payment of ${input.amountXlm} XLM was recorded for meter ${escapeHtml(input.meterId)}.</p><p>Transaction: ${escapeHtml(input.transactionHash)}</p>`,
+      subject: `SolarGrid payment confirmation for meter ${input.meterId}`,
+      text: `Your payment of ${input.amountXlm} XLM was recorded for meter ${input.meterId}. Plan: ${input.plan ?? receipt?.plan ?? "Unknown"}. Payer: ${input.payer}. Transaction: ${input.transactionHash}. Your invoice is attached.`,
+      html: `<h1>Payment confirmed</h1><p>Your payment of ${input.amountXlm} XLM was recorded for meter ${escapeHtml(input.meterId)}.</p><p>Plan: ${escapeHtml(input.plan ?? receipt?.plan ?? "Unknown")}</p><p>Transaction: ${escapeHtml(input.transactionHash)}</p><p>Your invoice is attached as a PDF.</p>`,
+      attachments: pdf && receipt ? [{ filename: `${receipt.invoiceNumber}.pdf`, content: pdf, contentType: "application/pdf" }] : undefined,
     });
   } catch (error) {
     logger.warn("Trade email delivery failed", { meterId: input.meterId, error });
   }
+}
+
+export async function resendPaymentInvoice(meterId: string, paymentId?: string): Promise<boolean> {
+  const receipt = paymentId ? getReceipt(paymentId) : getLatestReceiptForMeter(meterId);
+  if (!receipt || receipt.meterId !== meterId) return false;
+  const account = getBillingAccount(meterId);
+  if (!account?.email) return false;
+  await emailTrade({
+    meterId,
+    payer: "the payment account",
+    amountXlm: receipt.amount / STROOPS_PER_XLM,
+    transactionHash: receipt.transactionHash,
+    plan: receipt.plan,
+  });
+  return true;
 }
 
 export async function emailPriceAlert(input: { email: string; title: string; message: string }): Promise<boolean> {

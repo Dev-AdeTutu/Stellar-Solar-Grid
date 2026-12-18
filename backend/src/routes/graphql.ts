@@ -12,6 +12,8 @@
  *    through the `rest` pass-through field with the caller's auth headers.
  */
 import { Router } from "express";
+import type { Server as HttpServer, IncomingMessage } from "node:http";
+import { WebSocketServer, WebSocket } from "ws";
 import { GraphQLError, execute, parse, specifiedRules, validate } from "graphql";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { z } from "zod";
@@ -56,8 +58,7 @@ import {
 } from "./devices.js";
 import { deriveAlerts, forecastProduction, getWeather, recordObservation } from "../lib/weather.js";
 import { getStakerInfo, getStakingStats, getVotingPower } from "../lib/staking.js";
-import { getVppCapacitySnapshot } from "../lib/vpp.js";
-import { subscribeRealtime } from "../lib/realtime.js";
+import { subscribeMeterBalance } from "../graphql/balanceEvents.js";
 
 export { schema };
 
@@ -529,4 +530,37 @@ graphqlRouter.post("/", async (req, res) => {
 
 export function clearPersistedQueriesForTests(): void {
   persistedQueries.clear();
+}
+
+/** Attach the graphql-transport-ws endpoint used by dashboard subscriptions. */
+export function attachGraphQLWebSocket(httpServer: HttpServer): void {
+  const wss = new WebSocketServer({ noServer: true });
+  httpServer.on("upgrade", (req: IncomingMessage, socket, head) => {
+    if (!req.url?.split("?")[0].match(/^\/(api\/)?graphql$/)) return;
+    wss.handleUpgrade(req, socket, head, (client) => wss.emit("connection", client, req));
+  });
+
+  wss.on("connection", (client: WebSocket) => {
+    let unsubscribe: (() => void) | undefined;
+    client.on("message", (raw) => {
+      let message: any;
+      try { message = JSON.parse(raw.toString()); } catch { return; }
+      if (message.type === "connection_init") {
+        client.send(JSON.stringify({ type: "connection_ack" }));
+        return;
+      }
+      if (message.type !== "subscribe") return;
+      const meterId = message.payload?.variables?.meterId;
+      if (typeof meterId !== "string" || !meterId) {
+        client.send(JSON.stringify({ id: message.id, type: "error", payload: [{ message: "meterId is required" }] }));
+        return;
+      }
+      unsubscribe?.();
+      unsubscribe = subscribeMeterBalance(meterId, (update) => {
+        if (client.readyState !== WebSocket.OPEN) return;
+        client.send(JSON.stringify({ id: message.id, type: "next", payload: { data: { meterBalanceUpdated: update } } }));
+      });
+    });
+    client.on("close", () => unsubscribe?.());
+  });
 }

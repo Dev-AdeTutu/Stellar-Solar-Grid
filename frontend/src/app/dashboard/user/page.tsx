@@ -24,7 +24,6 @@ import {
 } from "@/services/meterService";
 import { parseWalletError } from "@/lib/errors";
 import { useToast } from "@/components/ToastProvider";
-import { useInterval } from "@/hooks/useInterval";
 import {
   requestPushPermissionOnFirstDashboardVisit,
   setupLowBalancePushNotifications,
@@ -34,10 +33,9 @@ import { formatXLM } from "@/lib/format";
 import PaymentSchedule from "@/components/PaymentSchedule";
 import EnergyDashboardWidget from "@/components/EnergyDashboardWidget";
 import BatteryDashboard from "@/components/BatteryDashboard";
-import { useTranslations } from "next-intl";
+import { MeterBalanceSubscription } from "@/components/MeterBalanceSubscription";
 
 const API = env.NEXT_PUBLIC_BACKEND_URL;
-const BALANCE_POLL_INTERVAL_MS = env.NEXT_PUBLIC_POLL_INTERVAL_MS;
 
 function stroopsToXlm(stroops: bigint): string {
   return formatXLM(stroops);
@@ -1058,14 +1056,27 @@ function GroupCard({
           ) : (
             meterData.map(({ id, data }) =>
               data ? (
-                <MeterCard
+                <div key={id}>
+                  <MeterBalanceSubscription
+                    meterId={id}
+                    onUpdate={(update) => {
+                      setMeters((prev) => {
+                        const existing = prev[id];
+                        if (!existing) return prev;
+                        return { ...prev, [id]: { ...existing, balance: BigInt(update.balance) } };
+                      });
+                      setLastRefresh(new Date(update.updatedAt));
+                    }}
+                  />
+                  <MeterCard
                   key={id}
                   meterId={id}
                   meter={data}
                   tags={tags[id] ?? []}
                   onAddTag={onAddTag}
                   onRemoveTag={onRemoveTag}
-                />
+                  />
+                </div>
               ) : (
                 <div key={id} className="relative">
                   <ErrorCard meterId={id} error={failedMeters[id] ?? "Unknown error"} />
@@ -1265,60 +1276,6 @@ export default function UserDashboardPage() {
     .filter((x) => x.members.length > 0);
   const ungroupedIds = visibleMeterIds.filter((id) => !inAnyGroup.has(id));
 
-  // Poll individual meter balances for live updates.
-  // useInterval does NOT fire on mount, so fetchAll() above handles the
-  // first load — no double-fetch on first render.
-  const pollBalances = useCallback(async () => {
-    if (!address || meterIds.length === 0) return;
-    let anyChanged = false;
-    for (const id of meterIds) {
-      try {
-        const res = await fetch(`${API}/api/meters/${id}/balance`);
-        if (!res.ok) continue;
-        const data = await res.json();
-        setMeters((prev) => {
-          const existing = prev[id];
-          if (!existing) return prev;
-          const nextBal = BigInt(data.balance ?? existing.balance);
-          const nextUnits = data.units_used ?? existing.units_used;
-          const nextActive = data.active ?? existing.active;
-
-          if (
-            existing.balance === nextBal &&
-            existing.units_used === nextUnits &&
-            existing.active === nextActive
-          ) {
-            return prev;
-          }
-
-          anyChanged = true;
-          return {
-            ...prev,
-            [id]: {
-              ...existing,
-              balance: nextBal,
-              units_used: nextUnits,
-              active: nextActive,
-            },
-          };
-        });
-
-        const threshold = Number(data.low_balance_threshold_stroops ?? 0);
-        const currentBalance = Number(data.balance ?? 0);
-        if (threshold > 0 && currentBalance <= threshold) {
-          setupLowBalancePushNotifications(address).catch(() => {
-            // Avoid interrupting dashboard polling if push setup fails.
-          });
-        }
-      } catch {
-        // Silently skip — full refresh will recover on next interval
-      }
-    }
-    if (anyChanged) {
-      setLastRefresh(new Date());
-    }
-  }, [address, meterIds]);
-
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
 
@@ -1347,8 +1304,7 @@ export default function UserDashboardPage() {
     );
   });
 
-  // Pause polling when address is gone or no meters loaded yet
-  useInterval(pollBalances, address && meterIds.length > 0 ? BALANCE_POLL_INTERVAL_MS : null);
+  // Meter balances are refreshed through MeterBalanceUpdated subscriptions.
 
   return (
     <ErrorBoundary>
