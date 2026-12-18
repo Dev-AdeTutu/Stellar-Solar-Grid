@@ -50,7 +50,6 @@ existing callers with identical paging (default 50 / cap 100) but no
 > must be updated to pass `offset`/`limit` and handle the
 > `(Vec<String>, bool)` return. Deploy the upgraded contract and the
 > updated backend/script together.
-
 ## Event Schema
 
 The contract emits Soroban events for real-time monitoring by backend and frontend systems.
