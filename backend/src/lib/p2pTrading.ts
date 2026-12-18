@@ -701,6 +701,131 @@ export function liquidateAccount(userId: string): DerivativeOrder[] {
   return liquidated;
 }
 
+// ---------------------------------------------------------------------------
+// Auto-liquidation on margin breach (#1328)
+// ---------------------------------------------------------------------------
+
+/** Maintenance margin as a fraction of notional (DERIVATIVES.md: 10%). */
+export const MAINTENANCE_MARGIN_RATIO = 0.1;
+
+export type LiquidationTriggeredEvent = {
+  positionId: string;
+  marginRatio: number;
+  liquidationPrice: number;
+  proceedsXlm: number;
+  triggeredAt: string;
+};
+
+export type MarginCheck = {
+  positionId: string;
+  markPrice: number;
+  equityXlm: number;
+  notionalXlm: number;
+  marginRatio: number;
+  maintenanceMarginRatio: number;
+  liquidated: boolean;
+  event: LiquidationTriggeredEvent | null;
+};
+
+const liquidationEvents: LiquidationTriggeredEvent[] = [];
+const liquidationListeners = new Set<(event: LiquidationTriggeredEvent) => void>();
+
+export function onLiquidationTriggered(
+  listener: (event: LiquidationTriggeredEvent) => void,
+): () => void {
+  liquidationListeners.add(listener);
+  return () => liquidationListeners.delete(listener);
+}
+
+export function getLiquidationEvents(): LiquidationTriggeredEvent[] {
+  return [...liquidationEvents];
+}
+
+/**
+ * Check one position's margin against the mark price (#1328).
+ * Equity = locked initial margin + unrealized PnL at mark; margin ratio =
+ * equity / notional (mark x quantity). Below MAINTENANCE_MARGIN_RATIO the
+ * position is closed at the mark price: remaining equity is distributed to
+ * the owner, the matched counterparty is settled for the opposite PnL, both
+ * sides' locked margin is released, and LiquidationTriggered is emitted.
+ */
+export function checkMargin(positionId: string, markPrice: number): MarginCheck {
+  const order = derivativeOrders.get(positionId);
+  if (!order) throw Object.assign(new Error("Derivative order not found"), { code: "NOT_FOUND" });
+  if (!(markPrice > 0)) throw Object.assign(new Error("Mark price must be positive"), { code: "INVALID" });
+
+  const initialMargin = Number((order.marginPerKwh * order.quantityKwh).toFixed(4));
+  const unrealized = computeDerivativeSettlement(order, markPrice);
+  const equityXlm = Number((initialMargin + unrealized).toFixed(4));
+  const notionalXlm = Number((markPrice * order.quantityKwh).toFixed(4));
+  const marginRatio = notionalXlm > 0 ? Number((equityXlm / notionalXlm).toFixed(6)) : 0;
+  const base: MarginCheck = {
+    positionId,
+    markPrice,
+    equityXlm,
+    notionalXlm,
+    marginRatio,
+    maintenanceMarginRatio: MAINTENANCE_MARGIN_RATIO,
+    liquidated: false,
+    event: null,
+  };
+  if (order.status !== "matched" || marginRatio >= MAINTENANCE_MARGIN_RATIO) return base;
+
+  const proceedsXlm = Math.max(0, equityXlm);
+  const now = new Date().toISOString();
+  order.status = "liquidated";
+  order.settledAt = now;
+  order.settlementPrice = markPrice;
+  order.settlementXlm = Number((proceedsXlm - initialMargin).toFixed(4));
+
+  const account = getOrCreateMarginAccount(order.userId);
+  account.lockedXlm = Number(Math.max(0, account.lockedXlm - initialMargin).toFixed(4));
+  account.balanceXlm = Number((account.balanceXlm + order.settlementXlm).toFixed(4));
+  account.updatedAt = now;
+
+  if (order.counterpartyId) {
+    const cpOrder = [...derivativeOrders.values()].find(
+      (o) => o.id !== order.id && o.userId === order.counterpartyId &&
+        o.counterpartyId === order.userId && o.status === "matched",
+    );
+    if (cpOrder) {
+      cpOrder.status = "liquidated";
+      cpOrder.settledAt = now;
+      cpOrder.settlementPrice = markPrice;
+      cpOrder.settlementXlm = Number((-order.settlementXlm).toFixed(4));
+    }
+    const cp = getOrCreateMarginAccount(order.counterpartyId);
+    cp.lockedXlm = Number(Math.max(0, cp.lockedXlm - initialMargin).toFixed(4));
+    cp.balanceXlm = Number((cp.balanceXlm - order.settlementXlm).toFixed(4));
+    cp.updatedAt = now;
+  }
+
+  const event: LiquidationTriggeredEvent = {
+    positionId,
+    marginRatio,
+    liquidationPrice: markPrice,
+    proceedsXlm,
+    triggeredAt: now,
+  };
+  liquidationEvents.push(event);
+  for (const listener of liquidationListeners) listener(event);
+  return { ...base, liquidated: true, event };
+}
+
+/**
+ * Oracle price-update hook (#1328): check every matched position at the new
+ * mark price and auto-liquidate any that breach maintenance margin.
+ */
+export function onOraclePriceUpdate(markPrice: number): MarginCheck[] {
+  const matched = [...derivativeOrders.values()].filter((o) => o.status === "matched");
+  const checks: MarginCheck[] = [];
+  for (const order of matched) {
+    if (order.status !== "matched") continue; // closed as a counterparty above
+    checks.push(checkMargin(order.id, markPrice));
+  }
+  return checks;
+}
+
 export function getDerivativeStats(): {
   openOrders: number;
   matchedOrders: number;

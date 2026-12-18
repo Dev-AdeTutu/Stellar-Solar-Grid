@@ -595,6 +595,7 @@ export default function DerivativesTradingPage() {
                   <th style={{ padding: '6px 4px' }}>Entry</th>
                   <th style={{ padding: '6px 4px' }}>Current</th>
                   <th style={{ padding: '6px 4px' }}>Margin</th>
+                  <th style={{ padding: '6px 4px' }}>Margin health</th>
                   <th style={{ padding: '6px 4px' }}>Unrealized PnL</th>
                   <th style={{ padding: '6px 4px' }}>Status</th>
                   <th style={{ padding: '6px 4px' }}>Action</th>
@@ -619,6 +620,23 @@ export default function DerivativesTradingPage() {
                         <div style={{ fontSize: 11, color: '#6b7280' }}>
                           maint {formatCurrency(p.maintenanceMargin)}
                         </div>
+                      </td>
+                      <td style={{ padding: '6px 4px', minWidth: 110 }}>
+                        {(() => {
+                          const equity = p.margin + p.unrealizedPnl;
+                          const notional = p.currentPrice * p.quantity;
+                          const ratio = notional > 0 ? equity / notional : 0;
+                          const pct = Math.max(0, Math.min(100, (ratio / 0.2) * 100));
+                          const color = ratio < 0.1 ? '#dc2626' : ratio < 0.15 ? '#d97706' : '#059669';
+                          return (
+                            <div title={`Margin ratio ${(ratio * 100).toFixed(1)}% (maintenance 10%)`}>
+                              <div style={{ height: 8, borderRadius: 4, backgroundColor: '#e5e7eb', overflow: 'hidden' }}>
+                                <div style={{ width: `${pct}%`, height: '100%', backgroundColor: color }} />
+                              </div>
+                              <div style={{ fontSize: 11, color }}>{(ratio * 100).toFixed(1)}%</div>
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td
                         style={{
