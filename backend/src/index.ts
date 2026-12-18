@@ -1,6 +1,9 @@
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { parse, specifiedRules, validate } from "graphql";
+import { WebSocketServer } from "ws";
+import { useServer } from "graphql-ws/use/ws";
 import { createRequire } from "module";
 import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
@@ -24,7 +27,6 @@ import { webhookRouter } from "./routes/webhooks.js";
 import { complianceRouter, complianceMonitor } from "./routes/compliance.js";
 import { benchmarkingRouter } from "./routes/benchmarking.js";
 import { educationRouter } from "./routes/education.js";
-import { startIoTBridge } from "./iot/bridge.js";
 import { auditRouter } from "./routes/audit.js";
 import { socialRouter } from "./routes/social.js";
 import { startLeaderboardScheduler } from "./lib/social.js";
@@ -38,7 +40,6 @@ import { locationalPricingRouter } from "./routes/locationalPricing.js";
 import { startLocationalPricing } from "./lib/locationalPricing.js";
 import { anonymousAuthRouter } from "./routes/anonymousAuth.js";
 import { marketTradeAnalyticsRouter } from "./routes/marketTradeAnalytics.js";
-import { startIoTBridge } from "./iot/bridge.js";
 import { statsRouter } from "./routes/stats.js";
 import { collaboratorRouter } from "./routes/collaborators.js";
 import { allowlistRouter } from "./routes/allowlist.js";
@@ -55,6 +56,7 @@ import { orderBookRouter, attachOrderBookWebSocket } from "./routes/orderBook.js
 import { pushSubscriptionsRouter } from "./routes/pushSubscriptions.js";
 import { solarRouter } from "./routes/solar.js";
 import { weatherRouter } from "./routes/weather.js";
+import { demandResponseBaselineHistoryRouter } from "./routes/demandResponseBaselineHistory.js";
 import { usageEventsRouter } from "./routes/usageEvents.js";
 import { analyticsRouter } from "./routes/analytics.js";
 import { createMarketAnalyticsRouter } from "./routes/marketAnalytics.js";
@@ -92,6 +94,7 @@ import { chatbotRouter } from "./routes/chatbot.js";
 import { complianceReportsRouter } from "./routes/complianceReports.js";
 import { portfolioRouter } from "./routes/portfolio.js";
 import { vppRouter } from "./routes/vpp.js";
+import { startVppCapacityRefresh } from "./lib/vpp.js";
 import { gridServicesRouter } from "./routes/gridServices.js";
 import { setRelaySender, startSmartHomeScheduler } from "./lib/smartHome.js";
 import { startHealthMonitor } from "./lib/meterHealth.js";
@@ -292,6 +295,7 @@ app.use("/api/email-notifications", emailNotificationsRouter);
 app.use("/api/solar", solarRouter);
 app.use("/api/weather", weatherRouter);
 app.use("/api/usage-events", usageEventsRouter);
+app.use("/api/demand-response", demandResponseBaselineHistoryRouter);
 app.use("/api/usage", usageRouter);
 app.use("/api/analytics/market", createMarketAnalyticsRouter(initUsageEventStore));
 app.use("/api/analytics", analyticsRouter);
@@ -453,11 +457,38 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok' });
 });
 
-app.listen(PORT, () => {
-  startDataLakeWorker(initUsageEventStore());
-const httpServer = app.listen(PORT, () => {
+const httpServer = createServer(app);
+startDataLakeWorker(initUsageEventStore());
+startVppCapacityRefresh();
+attachTradingWebSocket(httpServer);
+attachOrderBookWebSocket(httpServer);
+attachWidgetLiveUpdates(httpServer);
+
+const graphQLWsServer = new WebSocketServer({ server: httpServer, path: "/api/graphql" });
+useServer(
+  {
+    schema,
+    onSubscribe: (_ctx, message) => {
+      const { query, variables, operationName } = message.payload;
+      if (!query) throw new Error("GraphQL query is required");
+      const document = parse(query);
+      const errors = validate(schema, document, specifiedRules);
+      if (errors.length) return errors;
+      return {
+        schema,
+        document,
+        rootValue,
+        contextValue: createContext(),
+        variableValues: variables,
+        operationName,
+      };
+    },
+  },
+  graphQLWsServer,
+);
+
+httpServer.listen(PORT, () => {
   logger.info({ port: PORT, network: process.env.STELLAR_NETWORK ?? "testnet" }, "SolarGrid backend started");
-  initUsageEventStore();
   startUsageEventRetryWorker();
   logger.info("SolarGrid backend listening", { port: PORT });
   startLimitWatcher(stellarService);
@@ -467,13 +498,11 @@ const httpServer = app.listen(PORT, () => {
   } catch (err) {
     logger.error("Failed to start IoT bridge", { err });
   }
-  // Start IoT self-healing system for automated failure recovery
   try {
     startSelfHealing();
   } catch (err) {
     logger.error("Failed to start self-healing system", { err });
   }
-  // #993: listen for diagnostic results reported by meters over MQTT
   try {
     startDiagnosticResultListener();
   } catch (err) {

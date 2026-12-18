@@ -33,6 +33,7 @@ import {
   distributeEarnings,
   getPerformance,
   getResource,
+  getVppCapacitySnapshot,
   getVpp,
   isServiceOpen,
   joinVpp,
@@ -220,6 +221,13 @@ vppRouter.post(
 );
 
 vppRouter.get(
+  "/capacity",
+  asyncHandler(async (_req: Request, res: Response) => {
+    res.json(getVppCapacitySnapshot());
+  }),
+);
+
+vppRouter.get(
   "/:vppId",
   asyncHandler(async (req: Request, res: Response) => {
     const id = VppId.safeParse(req.params.vppId);
@@ -364,4 +372,3 @@ vppRouter.get(
     }
   }),
 );
-

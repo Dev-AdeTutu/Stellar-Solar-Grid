@@ -62,6 +62,12 @@ import { subscribeMeterBalance } from "../graphql/balanceEvents.js";
 
 export { schema };
 
+const vppCapacityUpdatedField = schema.getSubscriptionType()?.getFields().vppCapacityUpdated;
+if (vppCapacityUpdatedField) {
+  vppCapacityUpdatedField.subscribe = () => subscribeRealtime("vppCapacityUpdated", "*");
+  vppCapacityUpdatedField.resolve = (event: { payload: unknown }) => event.payload;
+}
+
 // ── Per-request context / memoisation ───────────────────────────────────────
 
 export type GraphQLContext = {
@@ -399,6 +405,8 @@ export const rootValue = {
       },
     };
   },
+
+  vppCapacity: () => getVppCapacitySnapshot(),
 
   // Staking (#899)
   stakingStats: (_a: unknown, ctx?: Ctx) => memo(ctx, "staking:stats", getStakingStats),

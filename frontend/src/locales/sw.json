@@ -18,7 +18,8 @@
     "openMenu": "Fungua menyu",
     "closeMenu": "Funga menyu",
     "languageToggle": "Kiswahili",
-    "languageLabel": "Badilisha lugha"
+    "languageLabel": "Badilisha lugha",
+    "emergency": "Dharura"
   },
   "home": {
     "tagline": "Nishati ya jua nafuu ya kulipia unapotumia, ikiendeshwa na blockchain ya Stellar. Hakuna gharama kubwa za kuanzia — ni nishati safi kwa masharti yako.",
@@ -225,5 +226,115 @@
       "below_average": "⚡ Chini ya Wastani",
       "consistent": "📊 Thabiti"
     }
+  },
+  "emergency": {
+    "title": "Kushirikiana Nishati Wakati wa Dharura",
+    "loading": "Inapakia…",
+    "active": "Hali ya dharura imewashwa",
+    "inactive": "Uendeshaji wa kawaida",
+    "since": "tangu",
+    "pool": "Hifadhi ya pamoja",
+    "donated": "Jumla iliyotolewa",
+    "donors": "Wachangiaji",
+    "facilities": "Vituo vya kipaumbele",
+    "noFacilities": "Hakuna vituo vilivyosajiliwa.",
+    "facility": "Kituo",
+    "type": "Aina",
+    "coverage": "Iliyotengwa / mahitaji",
+    "donateTitle": "Changia nishati",
+    "meterId": "Kitambulisho cha mita yako",
+    "donate": "Changia",
+    "donateSuccess": "Asante! Nishati yako imeongezwa kwenye hifadhi ya pamoja.",
+    "donateFailed": "Mchango umeshindwa. Tafadhali jaribu tena.",
+    "recentDonations": "Michango ya hivi karibuni",
+    "types": {
+      "hospital": "Hospitali",
+      "clinic": "Kliniki",
+      "water": "Ugavi wa maji",
+      "shelter": "Makazi",
+      "school": "Shule",
+      "household": "Kaya"
+    }
+  },
+  "recommendations": {
+    "title": "Mapendekezo kwako",
+    "none": "Hakuna mapendekezo mapya wiki hii.",
+    "estimated": "Akiba inayokadiriwa: {kwh} kWh/wiki",
+    "accept": "Kubali",
+    "dismiss": "Ondoa",
+    "estimatedSavings": "Akiba ya kila wiki inayokadiriwa",
+    "actualSavings": "Akiba halisi ya kila wiki"
+  },
+  "delegation": {
+    "title": "Uwakilishaji wa Akaunti",
+    "addDelegate": "Ongeza Mwakilishi",
+    "delegateAddress": "Anwani ya Mwakilishi",
+    "permissions": "Ruhusa",
+    "viewOnly": "Kutazama Pekee",
+    "pay": "Lipa",
+    "admin": "Msimamizi",
+    "expiry": "Mwisho wa Muda",
+    "remove": "Ondoa",
+    "noDelegates": "Bado hakuna wawakilishi walioongezwa.",
+    "added": "Mwakilishi ameongezwa kwa mafanikio.",
+    "removed": "Mwakilishi ameondolewa kwa mafanikio."
+  },
+  "technician": {
+    "title": "Tovuti ya Fundi",
+    "workOrders": "Maagizo ya Kazi",
+    "assignedTo": "Amekabidhiwa Kwa",
+    "complete": "Kamilisha",
+    "notes": "Maelezo",
+    "scanMeter": "Changanua Mita",
+    "uploadPhoto": "Pakia Picha",
+    "noOrders": "Hakuna maagizo ya kazi uliyokabidhiwa."
+  },
+  "seasonal": {
+    "currentSeason": "Msimu wa Sasa",
+    "multiplier": "Kizidishi cha Kiwango",
+    "history": "Historia ya Misimu",
+    "comparison": "Ulinganisho wa Misimu"
+  },
+  "surveys": {
+    "title": "Utafiti wa Kuridhika kwa Wateja",
+    "nps": "Alama ya Pendekezo Halisi (NPS)",
+    "promoters": "Wanaopendekeza",
+    "passives": "Wasioegemea",
+    "detractors": "Wakosoaji",
+    "responses": "Majibu",
+    "averageScore": "Alama ya Wastani"
+  },
+  "offlinePayment": {
+    "title": "Hakuna Intaneti? Lipa kwa SMS",
+    "close": "Funga",
+    "offlineNotice": "Huna muunganisho wa intaneti. Tumia msimbo wa QR hapa chini kulipa ukiwa nje ya mtandao.",
+    "qrLabel": "Msimbo wa QR wa malipo ya nje ya mtandao",
+    "scanOffline": "📲 Changanua QR ili kulipa nje ya mtandao",
+    "qrTitle": "Msimbo wa QR wa malipo ya nje ya mtandao",
+    "scanInstructions": "Changanua kwa simu yako ili kuanzisha malipo ya SMS ya nje ya mtandao",
+    "smsFormat": "Muundo wa SMS",
+    "sendSmsFormat": "Tuma SMS kwa muundo huu:",
+    "example": "Mfano",
+    "copyExample": "Nakili mfano wa SMS",
+    "copied": "✓ Imenakiliwa",
+    "copy": "Nakili",
+    "copyFailed": "Imeshindikana kunakili kiotomatiki. Chagua na unakili maandishi hapa chini:",
+    "manualCopy": "Maandishi ya SMS ya kunakili mwenyewe",
+    "sendTo": "Tuma kwa:",
+    "planCodes": "Misimbo ya Mpango",
+    "daily": "Kila siku",
+    "weekly": "Kila wiki",
+    "usageBased": "Kulingana na Matumizi",
+    "whatNext": "Nini kitatokea baadaye?",
+    "confirmation": "Utapokea SMS ya uthibitisho ndani ya sekunde 60.",
+    "topUp": "Salio la mita yako litaongezwa kiotomatiki.",
+    "recorded": "Muamala utaandikwa kwenye blockchain ya Stellar.",
+    "docs": "📄 Tazama nyaraka za webhook ya SMS ↗",
+    "unavailable": "Malipo ya blockchain hayapatikani ukiwa nje ya mtandao. Tumia QR au SMS hapo juu.",
+    "offlinePay": "Nje ya mtandao — tumia QR",
+    "sending": "Inatuma…",
+    "pay": "Lipa",
+    "paymentSuccess": "Ombi la malipo ya SMS limetumwa. Angalia simu yako kwa uthibitisho.",
+    "paymentError": "Imeshindikana kuanzisha malipo. Tafadhali jaribu tena au tumia hatua za SMS hapo juu."
   }
 }

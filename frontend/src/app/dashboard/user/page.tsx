@@ -1108,6 +1108,8 @@ function GroupCard({
 }
 
 export default function UserDashboardPage() {
+  const dashboardT = useTranslations("dashboard.user");
+  const walletT = useTranslations("wallet");
   const { address, connect } = useWalletStore();
   const { showToast } = useToast();
 
@@ -1311,7 +1313,7 @@ export default function UserDashboardPage() {
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-6">
           <div>
-            <h1 className="text-2xl sm:text-3xl font-bold text-solar-yellow">My Meters</h1>
+            <h1 className="text-2xl sm:text-3xl font-bold text-solar-yellow">{dashboardT("title")}</h1>
             {lastRefresh && (
               <p className="text-xs text-gray-500 mt-0.5">
                 Last updated {lastRefresh.toLocaleTimeString()}
@@ -1476,12 +1478,12 @@ export default function UserDashboardPage() {
         {/* Not connected */}
         {!address && (
           <div className="rounded-xl border border-white/10 bg-solar-accent p-10 text-center">
-            <p className="text-gray-400 mb-5">Connect your wallet to view your meters.</p>
+            <p className="text-gray-400 mb-5">{dashboardT("connectWallet")}</p>
             <button
               onClick={connect}
               className="rounded-lg bg-solar-yellow px-6 py-2.5 font-semibold text-solar-dark hover:opacity-90 transition"
             >
-              Connect Wallet
+              {walletT("connect")}
             </button>
           </div>
         )}
@@ -1532,7 +1534,7 @@ export default function UserDashboardPage() {
         {/* No meters */}
         {address && !loading && !error && meterIds.length === 0 && (
           <div className="rounded-xl border border-white/10 bg-solar-accent p-10 text-center text-gray-400 text-sm">
-            No meters registered to this address.
+            {dashboardT("noMeters")}
           </div>
         )}
 
