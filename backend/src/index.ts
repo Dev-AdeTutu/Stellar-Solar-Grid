@@ -43,6 +43,7 @@ import { statsRouter } from "./routes/stats.js";
 import { collaboratorRouter } from "./routes/collaborators.js";
 import { allowlistRouter } from "./routes/allowlist.js";
 import { adminLoginRouter } from "./routes/adminLogin.js";
+import { adminKeysRouter } from "./routes/adminKeys.js";
 import { metricsRouter } from "./routes/metrics.js";
 import { providerRouter } from "./routes/provider.js";
 import { smsConfigRouter } from "./routes/smsConfig.js";
@@ -58,7 +59,7 @@ import { usageEventsRouter } from "./routes/usageEvents.js";
 import { analyticsRouter } from "./routes/analytics.js";
 import { createMarketAnalyticsRouter } from "./routes/marketAnalytics.js";
 import { insightsRouter } from "./routes/insights.js";
-import { graphqlRouter } from "./routes/graphql.js";
+import { graphqlRouter, attachGraphQLWebSocket } from "./routes/graphql.js";
 import { usageRouter } from "./routes/usage.js";
 import { meterMapRouter } from "./routes/meterMap.js";
 import { delegatesRouter } from "./routes/delegates.js";
@@ -246,6 +247,7 @@ function isOutdated(version: string): boolean {
 app.use("/api/admin", writeLimiter, adminLoginRouter);
 app.use("/api/admin", adminLakeRouter);
 app.use("/api/admin", adminAuditRouter);
+app.use("/api/admin", writeLimiter, adminKeysRouter);
 app.use("/api/meters/map", meterMapRouter);
 app.use("/api/keys", writeLimiter, apiKeysRouter);
 app.use("/api/meters", meterHealthRouter);
@@ -481,6 +483,7 @@ const httpServer = app.listen(PORT, () => {
 attachTradingWebSocket(httpServer);
 attachOrderBookWebSocket(httpServer);
 attachWidgetLiveUpdates(httpServer);
+attachGraphQLWebSocket(httpServer);
 
 httpServer.listen(PORT, () => {
   console.log(`Backend listening on port ${PORT}`);

@@ -445,6 +445,8 @@ export const typeDefs = /* GraphQL */ `
   # ── Roots ──────────────────────────────────────────────────────────────────
 
   type Subscription {
+    """Pushes the latest on-chain balance after a successful IoT usage batch. Subscribe with the meter ID; balance is returned in stroops as a string."""
+    meterBalanceUpdated(meterId: String!): MeterBalance!
     meterBalanceChanged(meterId: String!): MeterBalance!
     meterStatusChanged(meterId: String!): MeterStatus!
     paymentConfirmed(address: String!): Payment!

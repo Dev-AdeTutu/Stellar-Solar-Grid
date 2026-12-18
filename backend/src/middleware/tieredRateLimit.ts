@@ -4,13 +4,21 @@
  */
 import type { NextFunction, Request, Response } from "express";
 import { consume } from "../lib/tieredRateLimit.js";
+import { getApiKeyLimitsByPlaintext } from "../lib/apiKeys.js";
 
 export function consumerIdOf(req: Request): string {
   return (req.header("x-api-key") ?? req.header("x-user-id") ?? req.ip ?? "anonymous").trim();
 }
 
 export function tieredRateLimiter(req: Request, res: Response, next: NextFunction): void {
-  const result = consume(consumerIdOf(req));
+  const apiKey = req.header("x-api-key");
+  const custom = apiKey ? getApiKeyLimitsByPlaintext(apiKey) : undefined;
+  const isWrite = !["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase());
+  const customLimit = isWrite ? custom?.custom_write_limit : custom?.custom_read_limit;
+  const result = consume(consumerIdOf(req), Date.now(), customLimit == null ? undefined : {
+    requestsPerMinute: customLimit,
+    requestsPerDay: customLimit,
+  });
   res.setHeader("X-RateLimit-Tier", result.tier);
   res.setHeader("X-RateLimit-Limit", String(result.limitPerMinute));
   res.setHeader("X-RateLimit-Remaining", String(result.remainingMinute));

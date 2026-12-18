@@ -12,6 +12,7 @@
  */
 import path from "node:path";
 import Database from "better-sqlite3";
+import fs from "node:fs";
 import { registerDatabase } from "./databaseLifecycle.js";
 
 export type Tier = "free" | "basic" | "premium" | "enterprise";
@@ -152,9 +153,9 @@ function upgradePrompt(tier: Tier, dayCount: number): ConsumeResult["upgrade"] {
   return { suggestedTier: suggested, message: `You have used ${pct}% of your ${tier} daily quota. Upgrade to ${suggested} for higher limits.` };
 }
 
-export function consume(consumerId: string, now = Date.now()): ConsumeResult {
+export function consume(consumerId: string, now = Date.now(), custom?: { requestsPerMinute?: number; requestsPerDay?: number }): ConsumeResult {
   const tier = getTier(consumerId);
-  const limits = TIERS[tier];
+  const limits = { ...TIERS[tier], ...custom };
   const u = load(consumerId, now);
   const dayExceeded = u.dayCount >= limits.requestsPerDay;
   const allowed = !dayExceeded && u.tokens >= 1;
