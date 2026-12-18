@@ -9,10 +9,11 @@ import esMessages from "@/locales/es.json";
 import deMessages from "@/locales/de.json";
 import zhMessages from "@/locales/zh.json";
 import arMessages from "@/locales/ar.json";
+import { env } from "@/lib/env";
 
 export type Locale = "en" | "es" | "fr" | "de" | "zh" | "ar" | "sw";
 
-export const LOCALE_OPTIONS: ReadonlyArray<{ value: Locale; label: string }> = [
+const ALL_LOCALE_OPTIONS: ReadonlyArray<{ value: Locale; label: string }> = [
   { value: "en", label: "English" },
   { value: "es", label: "Español" },
   { value: "fr", label: "Français" },
@@ -21,6 +22,11 @@ export const LOCALE_OPTIONS: ReadonlyArray<{ value: Locale; label: string }> = [
   { value: "ar", label: "العربية" },
   { value: "sw", label: "Kiswahili" },
 ];
+
+const configuredLocales = new Set(env.NEXT_PUBLIC_SUPPORTED_LOCALES.split(",").map((value) => value.trim()));
+export const LOCALE_OPTIONS: ReadonlyArray<{ value: Locale; label: string }> = ALL_LOCALE_OPTIONS.filter(
+  ({ value }) => value === "en" || configuredLocales.has(value),
+);
 
 /** Locales rendered right-to-left (#894). */
 export const RTL_LOCALES: ReadonlySet<Locale> = new Set<Locale>(["ar"]);
