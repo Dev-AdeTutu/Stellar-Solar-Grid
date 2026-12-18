@@ -19,6 +19,8 @@
  */
 
 import { createDemandResponseEvent, type DemandResponseEvent } from "./demandResponse.js";
+import { logger } from "./logger.js";
+import { publishRealtime } from "./realtime.js";
 import { sendPayment } from "./stellar.js";
 
 /** Resources handled per event-loop turn during a dispatch fan-out. */
@@ -165,6 +167,13 @@ export type VppPerformance = {
   measuredAt: string;
 };
 
+export type VppCapacitySnapshot = {
+  total_enrolled_kw: number;
+  available_kw: number;
+  dispatched_kw: number;
+  meters_online: number;
+};
+
 /** A dispatch instruction received from a grid operator. */
 export type DispatchSignal = {
   id: string;
@@ -220,6 +229,8 @@ const bids = new Map<string, GridServiceBid>();
 const settlements = new Map<string, VppSettlement>();
 const dispatchSignals = new Map<string, DispatchSignal>();
 const payouts = new Map<string, EarningsPayout>();
+let vppCapacitySnapshot: VppCapacitySnapshot | undefined;
+let vppCapacityRefreshTimer: NodeJS.Timeout | undefined;
 
 let idSeq = 1;
 function nextId(prefix: string): string {
@@ -451,6 +462,54 @@ export function committedCapacityKw(vppId: string): number {
       .filter((bid) => bid.vppId === vppId && (bid.status === "open" || bid.status === "accepted"))
       .reduce((sum, bid) => sum + Object.values(bid.reservedKw).reduce((s, kw) => s + kw, 0), 0),
   );
+}
+
+/** Aggregate enrolled and currently dispatchable capacity across active VPPs. */
+export function refreshVppCapacitySnapshot(): VppCapacitySnapshot {
+  const activeVppIds = new Set(listVpps().filter((vpp) => vpp.status === "active").map((vpp) => vpp.id));
+  const activeResources = [...resources.values()].filter((resource) => activeVppIds.has(resource.vppId));
+  const onlineResources = activeResources.filter((resource) => resource.status === "online");
+  const activeSignalKw = [...dispatchSignals.values()]
+    .filter((signal) => activeVppIds.has(signal.vppId) && signal.status === "dispatched")
+    .reduce(
+      (sum, signal) => sum + signal.instructions.reduce((instructionSum, instruction) => instructionSum + Math.abs(instruction.deltaKw), 0),
+      0,
+    );
+
+  vppCapacitySnapshot = {
+    total_enrolled_kw: round2(activeResources.reduce((sum, resource) => sum + resource.capacityKw, 0)),
+    available_kw: round2(onlineResources.reduce((sum, resource) => sum + resource.availableKw, 0)),
+    dispatched_kw: round2(activeSignalKw),
+    meters_online: new Set(onlineResources.map((resource) => resource.ownerId)).size,
+  };
+  publishRealtime({ type: "vppCapacityUpdated", key: "*", payload: vppCapacitySnapshot });
+  return { ...vppCapacitySnapshot };
+}
+
+/** Return the most recent aggregate, calculating it once if no refresh has run yet. */
+export function getVppCapacitySnapshot(): VppCapacitySnapshot {
+  return vppCapacitySnapshot ? { ...vppCapacitySnapshot } : refreshVppCapacitySnapshot();
+}
+
+/** Refresh the fleet aggregate immediately and every 60 seconds by default. */
+export function startVppCapacityRefresh(intervalMs = 60_000): () => void {
+  if (vppCapacityRefreshTimer) return () => stopVppCapacityRefresh();
+  refreshVppCapacitySnapshot();
+  vppCapacityRefreshTimer = setInterval(() => {
+    try {
+      refreshVppCapacitySnapshot();
+    } catch (error) {
+      // Keep the last successful snapshot available if a refresh encounters a transient error.
+      logger.error({ error }, "Failed to refresh VPP capacity snapshot");
+    }
+  }, intervalMs);
+  vppCapacityRefreshTimer.unref?.();
+  return () => stopVppCapacityRefresh();
+}
+
+export function stopVppCapacityRefresh(): void {
+  if (vppCapacityRefreshTimer) clearInterval(vppCapacityRefreshTimer);
+  vppCapacityRefreshTimer = undefined;
 }
 
 /**
@@ -939,11 +998,13 @@ function round2(value: number): number {
 
 /** Reset all VPP state. Test-only. */
 export function resetVppsForTests(): void {
+  stopVppCapacityRefresh();
   vpps.clear();
   resources.clear();
   bids.clear();
   settlements.clear();
   dispatchSignals.clear();
   payouts.clear();
+  vppCapacitySnapshot = undefined;
   idSeq = 1;
 }

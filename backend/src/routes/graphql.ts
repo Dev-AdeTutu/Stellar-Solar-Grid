@@ -56,8 +56,16 @@ import {
 } from "./devices.js";
 import { deriveAlerts, forecastProduction, getWeather, recordObservation } from "../lib/weather.js";
 import { getStakerInfo, getStakingStats, getVotingPower } from "../lib/staking.js";
+import { getVppCapacitySnapshot } from "../lib/vpp.js";
+import { subscribeRealtime } from "../lib/realtime.js";
 
 export { schema };
+
+const vppCapacityUpdatedField = schema.getSubscriptionType()?.getFields().vppCapacityUpdated;
+if (vppCapacityUpdatedField) {
+  vppCapacityUpdatedField.subscribe = () => subscribeRealtime("vppCapacityUpdated", "*");
+  vppCapacityUpdatedField.resolve = (event: { payload: unknown }) => event.payload;
+}
 
 // ── Per-request context / memoisation ───────────────────────────────────────
 
@@ -396,6 +404,8 @@ export const rootValue = {
       },
     };
   },
+
+  vppCapacity: () => getVppCapacitySnapshot(),
 
   // Staking (#899)
   stakingStats: (_a: unknown, ctx?: Ctx) => memo(ctx, "staking:stats", getStakingStats),
