@@ -38,12 +38,15 @@ const BREAKER_TIMEOUT_MS = Number(process.env.RPC_CIRCUIT_TIMEOUT_MS ?? 20_000);
 const FAILURE_THRESHOLD = Number(process.env.RPC_CIRCUIT_FAILURE_THRESHOLD ?? 5);
 // Cool-off period before the breaker allows a single trial ("half-open") request.
 const RESET_TIMEOUT_MS = Number(process.env.RPC_CIRCUIT_RESET_MS ?? 30_000);
+// Number of successful half-open probes required before normal traffic resumes.
+const CLOSE_THRESHOLD = Number(process.env.RPC_CIRCUIT_CLOSE_THRESHOLD ?? 1);
 
 export interface RpcBreakerOptions {
   name?: string;
   timeout?: number;
   errorThresholdPercentage?: number;
   volumeThreshold?: number;
+  closeThreshold?: number;
   resetTimeout?: number;
   rollingCountTimeout?: number;
   rollingCountBuckets?: number;
@@ -55,6 +58,10 @@ export interface RpcBreakerOptions {
  * small threshold/reset window instead of waiting out production defaults.
  */
 export function createRpcBreaker(opts: RpcBreakerOptions = {}): CircuitBreaker {
+  const requestedCloseThreshold = opts.closeThreshold ?? CLOSE_THRESHOLD;
+  const closeThreshold = Number.isFinite(requestedCloseThreshold)
+    ? Math.max(1, Math.floor(requestedCloseThreshold))
+    : 1;
   const breaker = new CircuitBreaker(async (fn: () => Promise<unknown>) => fn(), {
     name: opts.name ?? "stellar-rpc",
     timeout: opts.timeout ?? BREAKER_TIMEOUT_MS,
@@ -76,8 +83,17 @@ export function createRpcBreaker(opts: RpcBreakerOptions = {}): CircuitBreaker {
   // Instead, fireBreaker() below distinguishes "breaker is open" from
   // "the call itself failed" after the fact.
 
+  let successfulProbes = 0;
+  let probePending = false;
+  let reopeningForProbe = false;
+
   breaker.on("open", () => {
     rpcCircuitBreakerState.set(1);
+    if (reopeningForProbe) {
+      reopeningForProbe = false;
+      logger.warn("Stellar RPC circuit breaker awaiting additional successful probes");
+      return;
+    }
     rpcCircuitBreakerTrips.inc();
     logger.error(
       { resetTimeoutMs: opts.resetTimeout ?? RESET_TIMEOUT_MS },
@@ -86,13 +102,45 @@ export function createRpcBreaker(opts: RpcBreakerOptions = {}): CircuitBreaker {
   });
 
   breaker.on("halfOpen", () => {
+    probePending = true;
     rpcCircuitBreakerState.set(0.5);
     logger.warn("Stellar RPC circuit breaker HALF-OPEN — allowing a trial request");
   });
 
   breaker.on("close", () => {
-    rpcCircuitBreakerState.set(0);
-    logger.info("Stellar RPC circuit breaker CLOSED — RPC calls resumed");
+    if (!probePending) {
+      successfulProbes = 0;
+      rpcCircuitBreakerState.set(0);
+      logger.info("Stellar RPC circuit breaker CLOSED — RPC calls resumed");
+    }
+  });
+
+  // Opossum closes on the first successful half-open call. Reopen between
+  // probes when a higher recovery threshold is configured; explicitly close
+  // at the threshold so a successful trial can never leave recovery pending.
+  breaker.on("success", () => {
+    if (!probePending) return;
+
+    probePending = false;
+    successfulProbes += 1;
+    if (successfulProbes >= closeThreshold) {
+      successfulProbes = 0;
+      const wasHalfOpen = breaker.halfOpen;
+      breaker.close();
+      if (!wasHalfOpen) {
+        rpcCircuitBreakerState.set(0);
+        logger.info("Stellar RPC circuit breaker CLOSED — RPC calls resumed");
+      }
+    } else {
+      reopeningForProbe = true;
+      breaker.open();
+    }
+  });
+
+  breaker.on("failure", () => {
+    if (!probePending) return;
+    successfulProbes = 0;
+    probePending = false;
   });
 
   breaker.on("reject", () => {
