@@ -49,6 +49,7 @@
     "helmet": "^8.2.0",
     "ioredis": "^6.0.0",
     "jsonwebtoken": "^9.0.2",
+    "jspdf": "^4.2.1",
     "mqtt": "^5.7.0",
     "opossum": "^10.0.0",
     "pino": "^10.3.1",

@@ -146,6 +146,7 @@ import { startTheftMonitor } from "./lib/theftDetection.js";
 import { workOrdersRouter } from "./routes/workOrders.js";
 import { surveysRouter } from "./routes/surveys.js";
 import { lifespanRouter } from "./routes/lifespan.js";
+import { meterLifespanReportRouter } from "./routes/meterLifespanReport.js";
 import { capacityPlanningRouter } from "./routes/capacityPlanning.js";
 import { storageOptimizationRouter } from "./routes/storageOptimization.js";
 import { impactRouter } from "./routes/impact.js";
@@ -270,6 +271,8 @@ app.use("/api/meters", createApplianceRouter());
 startHealthMonitor();
 // #998: meter lifespan & depreciation tracking
 app.use("/api/meters", meterDepreciationRouter);
+// #1312: downloadable branded meter lifespan report
+app.use("/api/meters", meterLifespanReportRouter);
 startDepreciationMonitor();
 // #1055: meter configuration backup & restore
 app.use("/api/meter-config", writeLimiter, meterConfigRouter);

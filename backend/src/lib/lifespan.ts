@@ -74,6 +74,17 @@ export function recordMaintenance(meterId: string, actionId: string, completedAt
   return entry;
 }
 
+/** Completed maintenance events for reporting, oldest first. */
+export function getMaintenanceHistory(meterId: string) {
+  return (completed.get(meterId) ?? [])
+    .map((entry) => {
+      const action = ACTION_CATALOG.find((candidate) => candidate.id === entry.actionId);
+      return action ? { ...entry, title: action.title, intervalDays: action.intervalDays } : undefined;
+    })
+    .filter((entry): entry is { actionId: string; completedAt: string; title: string; intervalDays: number } => entry !== undefined)
+    .sort((a, b) => a.completedAt.localeCompare(b.completedAt));
+}
+
 /** Failure counts, downtime and cost grouped by cause, most frequent first. */
 export function analyzeFailures(meterId: string) {
   const byCause = new Map<FailureCause, { count: number; downtimeHours: number; repairCost: number }>();

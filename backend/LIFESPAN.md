@@ -19,5 +19,8 @@ Implemented in `src/lib/lifespan.ts`, exposed at `/api/lifespan`.
 | POST | `/api/lifespan/:meterId/failures` | `{ cause, occurredAt?, downtimeHours?, repairCost? }` |
 | POST | `/api/lifespan/:meterId/maintenance` | `{ actionId, completedAt? }` |
 | PUT | `/api/lifespan/:meterId/install-date` | `{ installedAt }` |
+| GET | `/api/meters/:meterId/lifespan/report.pdf` | — downloads a branded PDF with executive summary, lifespan health score, completed/upcoming maintenance timeline, ROI chart and ranked recommendations; includes a QR code to the meter page |
 
 State is in-memory; persist via a database adapter for production.
+
+The PDF uses `BRAND_NAME` and, when the URL returns a valid PNG or JPEG under 1 MiB, `BRAND_LOGO_URL`. Its lifespan health score is remaining service life divided by design life, capped at 100; failure penalties and completed maintenance extensions are reflected in the remaining-life estimate. The score is an operational planning indicator, not an electrical safety certification.

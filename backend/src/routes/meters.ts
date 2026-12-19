@@ -1521,6 +1521,10 @@ export function createMeterRouter(stellar: StellarService) {
 
       invalidateCache(`/api/meters/${req.params.id}`);
 
+      if (!event) {
+        return res.status(202).json({ event: null, hash: null, queued: true, buffered: true });
+      }
+
       res.json({
         event,
         hash: event.on_chain_tx_hash,
