@@ -155,6 +155,11 @@ export function markOffline(meterId: string): void {
   getShadow(meterId).online = false;
 }
 
+/** Meter IDs that currently have a shadow (used by the twin divergence monitor, #1309). */
+export function listShadowMeterIds(): string[] {
+  return [...shadows.keys()];
+}
+
 export function getHistory(meterId: string, limit = 100): ShadowHistoryEntry[] {
   return (history.get(meterId) ?? []).slice(-limit).reverse();
 }

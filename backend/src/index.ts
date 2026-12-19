@@ -67,6 +67,9 @@ import { meterMapRouter } from "./routes/meterMap.js";
 import { delegatesRouter } from "./routes/delegates.js";
 import { apiKeysRouter } from "./routes/apiKeys.js";
 import { meterHealthRouter } from "./routes/meterHealth.js";
+import { twinDiffRouter } from "./routes/twinDiff.js";
+import { startTwinDivergenceMonitor } from "./lib/twinDiff.js";
+import { adminMeterOpsRouter } from "./routes/adminMeterOps.js";
 import { emergencyContactsRouter } from "./routes/emergencyContacts.js";
 import { supportTicketsRouter } from "./routes/supportTickets.js";
 import { creditScoreRouter } from "./routes/creditScore.js";
@@ -263,6 +266,11 @@ app.use("/api/admin", writeLimiter, adminKeysRouter);
 app.use("/api/meters/map", meterMapRouter);
 app.use("/api/keys", writeLimiter, apiKeysRouter);
 app.use("/api/meters", meterHealthRouter);
+// #1309: digital twin diff (GET /api/meters/:id/twin/diff) and 15-minute divergence check
+app.use("/api/meters", twinDiffRouter);
+startTwinDivergenceMonitor();
+// #1308 / #1310: admin tamper history, MQTT rate-limit stats
+app.use("/api/admin/meters", adminMeterOpsRouter);
 app.use("/api/users/emergency-contacts", emergencyContactsRouter);
 app.use("/api/users", writeLimiter, creditScoreRouter);
 app.use("/api/meters", predictionRouter);
