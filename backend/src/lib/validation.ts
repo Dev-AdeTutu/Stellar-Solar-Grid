@@ -24,8 +24,14 @@ export const RegisterMeterSchema = z
     owner: z
       .string()
       .regex(STELLAR_ACCOUNT_REGEX, "Invalid Stellar account address format"),
+    // #1307: optional GPS location, validated and reverse-geocoded on registration
+    location_lat: z.number().min(-90).max(90).optional(),
+    location_lng: z.number().min(-180).max(180).optional(),
   })
-  .strict();
+  .strict()
+  .refine((m) => (m.location_lat === undefined) === (m.location_lng === undefined), {
+    message: "location_lat and location_lng must be provided together",
+  });
 
 export const BatchRegisterMetersSchema = z
   .object({

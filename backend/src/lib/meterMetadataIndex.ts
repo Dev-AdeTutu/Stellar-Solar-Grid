@@ -39,6 +39,15 @@ function applySchema(database: Database): void {
     CREATE INDEX IF NOT EXISTS idx_meter_metadata_location
       ON meter_metadata_index (location COLLATE NOCASE);
 
+    CREATE TABLE IF NOT EXISTS meter_geo (
+      meter_id TEXT PRIMARY KEY,
+      lat REAL NOT NULL,
+      lng REAL NOT NULL,
+      country TEXT,
+      region TEXT,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS meter_firmware_index (
       meter_id TEXT PRIMARY KEY,
       firmware_version TEXT NOT NULL,
@@ -72,6 +81,39 @@ export function indexMeterLocation(
       new Date().toISOString()
     );
   });
+}
+
+export type MeterGeoRecord = {
+  meter_id: string;
+  lat: number;
+  lng: number;
+  country: string | null;
+  region: string | null;
+  updated_at: string;
+};
+
+/** Store a meter's coordinates with the reverse-geocoded country/region (#1307). */
+export function indexMeterGeo(
+  meterId: string,
+  lat: number,
+  lng: number,
+  country: string | null,
+  region: string | null,
+): void {
+  pool.write((db) => {
+    db.prepare(`
+      INSERT OR REPLACE INTO meter_geo (meter_id, lat, lng, country, region, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(meterId, lat, lng, country, region, new Date().toISOString());
+  });
+}
+
+export function getMeterGeo(meterId: string): MeterGeoRecord | null {
+  const row = pool
+    .primaryDb()
+    .prepare("SELECT * FROM meter_geo WHERE meter_id = ?")
+    .get(meterId) as MeterGeoRecord | undefined;
+  return row ?? null;
 }
 
 /**
