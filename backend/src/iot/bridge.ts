@@ -16,6 +16,7 @@ import { processOperationalMessage, registeredMeter, stopMeterOperations } from 
 import { DeviceIdSchema, SourceUsageSchema } from "./telemetrySchemas.js";
 import mqtt from "mqtt";
 import { logger } from "../lib/logger.js";
+import { RedisCache } from "../lib/redisCache.js";
 import {
   persistAndSubmitUsageEvent,
   insertSubmittedUsageEvents,
@@ -365,53 +366,31 @@ const MAX_BATCH_SIZE = Math.min(
 
 // Bridge initialization guards to prevent duplicate startup
 let bridgeStarted = false;
+const BRIDGE_HEARTBEAT_KEY = `iot:bridge:last-seen:${process.pid}`;
+const configuredHeartbeatTimeout = Number(process.env.HEARTBEAT_TIMEOUT_MS ?? 30_000);
+const BRIDGE_HEARTBEAT_TIMEOUT_MS = Number.isFinite(configuredHeartbeatTimeout) ? Math.max(1_000, configuredHeartbeatTimeout) : 30_000;
+const BRIDGE_HEARTBEAT_INTERVAL_MS = Math.min(10_000, Math.max(1_000, BRIDGE_HEARTBEAT_TIMEOUT_MS / 3));
+const BRIDGE_HEARTBEAT_TTL_SECONDS = Math.max(90, Math.ceil((BRIDGE_HEARTBEAT_TIMEOUT_MS * 3) / 1_000));
+let bridgeHeartbeatHandle: ReturnType<typeof setInterval> | null = null;
+let contractEventPollHandle: ReturnType<typeof setInterval> | null = null;
 
 const FALLBACK_LOW_BALANCE_THRESHOLD = parseInt(
   process.env.USER_LOW_BALANCE_THRESHOLD ?? process.env.LOW_BALANCE_THRESHOLD ?? "500000",
 ); // 0.05 XLM in stroops
 
-// Module-scope batch state so shutdown and flush share the same buffer
-let pending: Reading[] = [];
+// Expose the MQTT-owned buffer to shutdown so restart never discards queued readings.
 let flushIntervalHandle: ReturnType<typeof setInterval> | null = null;
 let contractEventIntervalHandle: ReturnType<typeof setInterval> | null = null;
+let mqttQueueFlush: (() => Promise<void>) | null = null;
+let mqttQueueSize: () => number = () => 0;
 
 async function flush() {
-  if (pending.length === 0) return;
-  const batch = orderBatch(pending.splice(0));
-  logger.info(`Flushing batch of ${batch.length} meter update(s)`);
-  try {
-    const hash = await adminInvoke("batch_update_usage", [encodeBatch(batch)]);
-    logger.info(`Batch recorded on-chain: ${hash}`);
-    try {
-      insertSubmittedUsageEvents(
-        batch.map((b) => ({ meterId: b.meterId, units: b.units, cost: b.cost, sourceTopic: null })),
-        hash,
-      );
-    } catch (err) {
-      logger.error("Failed to persist batch usage events to local DB", { err });
-    }
-    for (const reading of batch) {
-      contractQuery("get_meter_balance", [StellarSdk.nativeToScVal(reading.meterId, { type: "symbol" })])
-        .then((value) => publishMeterBalanceUpdated({
-          meterId: reading.meterId,
-          balance: String(StellarSdk.scValToNative(value)),
-          updatedAt: new Date().toISOString(),
-        }))
-        .catch((err) => logger.warn("Failed to publish meter balance update", { meterId: reading.meterId, err }));
-    }
-    for (const reading of batch) {
-      checkAndNotifyLowBalance(reading.meterId).catch((err) => {
-        logger.error("Low balance check failed", { meterId: reading.meterId, err });
-      });
-    }
-  } catch (err) {
-    logger.error("Batch submission error", { err });
-  }
+  if (mqttQueueFlush) await mqttQueueFlush();
 }
 
 export async function stopIoTBridge(): Promise<void> {
   stopMeterOperations();
-  const pendingCount = pending.length;
+  const pendingCount = mqttQueueSize();
   if (flushIntervalHandle !== null) {
     clearInterval(flushIntervalHandle);
     flushIntervalHandle = null;
@@ -437,12 +416,35 @@ export async function stopIoTBridge(): Promise<void> {
     await flush();
     flushed = true;
   }
+  mqttQueueFlush = null;
+  mqttQueueSize = () => 0;
+  if (bridgeHeartbeatHandle !== null) {
+    clearInterval(bridgeHeartbeatHandle);
+    bridgeHeartbeatHandle = null;
+  }
+  if (contractEventPollHandle !== null) {
+    clearInterval(contractEventPollHandle);
+    contractEventPollHandle = null;
+  }
   logger.info("IoT bridge shutting down", { pendingCount, flushed });
   mqttClient?.end(true);
   mqttClient = null;
   lastBridgeHeartbeatAt = null;
   bridgeRestartFailures = 0;
   bridgeStarted = false;
+}
+
+export async function restartIoTBridge(): Promise<void> {
+  await stopIoTBridge();
+  startIoTBridge();
+}
+
+export function isIoTBridgeStarted(): boolean {
+  return bridgeStarted;
+}
+
+export async function getIoTBridgeHeartbeatLastSeen(): Promise<number | null> {
+  return await RedisCache.get<number>(BRIDGE_HEARTBEAT_KEY);
 }
 
 // Note: shutdown is coordinated centrally in index.ts's SIGTERM/SIGINT
@@ -946,6 +948,10 @@ export function startIoTBridge() {
   }
   bridgeStarted = true;
   lastBridgeHeartbeatAt = Date.now();
+  const heartbeat = () => { void RedisCache.set(BRIDGE_HEARTBEAT_KEY, Date.now(), BRIDGE_HEARTBEAT_TTL_SECONDS); };
+  heartbeat();
+  bridgeHeartbeatHandle = setInterval(heartbeat, BRIDGE_HEARTBEAT_INTERVAL_MS);
+  bridgeHeartbeatHandle.unref?.();
   startMqttBridge();
   startContractEventListener();
   // Start the watchdog before its heartbeat source. If the event loop stalls,
@@ -1089,6 +1095,8 @@ function startMqttBridge() {
     }
   };
 
+  mqttQueueFlush = flush;
+  mqttQueueSize = () => pending.length;
   // Issue #601: submit near-zero-balance meters first within the batch.
   flushIntervalHandle = setInterval(flush, FLUSH_INTERVAL_MS);
 
@@ -1296,6 +1304,7 @@ function startContractEventListener() {
   logger.info("Contract event listener started");
   if (contractEventIntervalHandle !== null) clearInterval(contractEventIntervalHandle);
   contractEventIntervalHandle = setInterval(pollContractEvents, EVENT_POLL_INTERVAL_MS);
+  contractEventIntervalHandle.unref?.();
 }
 
 async function pollContractEvents() {

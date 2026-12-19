@@ -7,6 +7,7 @@ import { fireWebhook, getWebhookUrls } from "./webhookRegistry.js";
 import { logger } from "./logger.js";
 import { getMqttClient } from "../iot/mqttClient.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { recordMeterEventSafely } from "./meterEvents.js";
 
 export type TamperEvent = {
   id: number;
@@ -41,6 +42,7 @@ function db(): Database.Database {
         disabled INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_tamper_events_meter_time ON meter_tamper_events (meter_id, detected_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_tamper_events_detected_at ON meter_tamper_events (detected_at DESC);
     `);
   }
   return database;
@@ -111,6 +113,7 @@ export async function processTamperEvent(
   }
   db().prepare("UPDATE meter_tamper_events SET disabled = ? WHERE id = ?").run(disabled ? 1 : 0, inserted.lastInsertRowid);
   const event = db().prepare("SELECT * FROM meter_tamper_events WHERE id = ?").get(inserted.lastInsertRowid) as TamperEvent;
+  recordMeterEventSafely({ meterId, eventType: "tamper_alert", dedupeKey: `tamper:${eventKey}`, createdAt: detectedAt, payload: { reason, sensorState, sourceTopic, disabled } });
   const body = JSON.stringify({ event: "meter_tamper_detected", meter_id: meterId, detected_at: detectedAt, reason, sensor_state: sensorState, disabled });
   await Promise.all([...getWebhookUrls().values()].map((url) => fireWebhook(url, body).catch((error) => logger.warn("Tamper webhook delivery failed", { meterId, url, error }))));
   const providerUrl = process.env.PROVIDER_WEBHOOK_URL;
@@ -123,6 +126,11 @@ export async function processTamperEvent(
   }
   logger.warn("Meter tamper detected and meter disabled", { event: "meter_tamper_detected", meterId, detectedAt, disabled });
   return event;
+}
+
+export function getTamperEventsSince(since: string, limit = 5000): TamperEvent[] {
+  const safeLimit = Math.min(10_000, Math.max(1, Math.trunc(limit)));
+  return db().prepare("SELECT * FROM meter_tamper_events WHERE detected_at >= ? ORDER BY detected_at DESC LIMIT ?").all(since, safeLimit) as TamperEvent[];
 }
 
 export function getTamperHistory(meterId: string, limit = 100): TamperEvent[] {

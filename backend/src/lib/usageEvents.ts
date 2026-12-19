@@ -946,6 +946,26 @@ export function getUsageHistory(
   };
 }
 
+export function getSubmittedUsageTotalsSince(since: string, meterIds?: readonly string[]): { totalUnits: number; eventCount: number } {
+  if (meterIds !== undefined && meterIds.length === 0) return { totalUnits: 0, eventCount: 0 };
+  if (meterIds === undefined) {
+    const row = db().prepare("SELECT COALESCE(SUM(units), 0) AS total_units, COUNT(*) AS event_count FROM usage_events WHERE status = 'submitted' AND received_at >= ?").get(since) as { total_units: number; event_count: number };
+    return { totalUnits: Number(row.total_units ?? 0), eventCount: Number(row.event_count ?? 0) };
+  }
+
+  let totalUnits = 0;
+  let eventCount = 0;
+  // Keep below SQLite's common 999-parameter limit for large meter fleets.
+  for (let offset = 0; offset < meterIds.length; offset += 500) {
+    const batch = meterIds.slice(offset, offset + 500);
+    const placeholders = batch.map(() => "?").join(",");
+    const row = db().prepare(`SELECT COALESCE(SUM(units), 0) AS total_units, COUNT(*) AS event_count FROM usage_events WHERE status = 'submitted' AND received_at >= ? AND meter_id IN (${placeholders})`).get(since, ...batch) as { total_units: number; event_count: number };
+    totalUnits += Number(row.total_units ?? 0);
+    eventCount += Number(row.event_count ?? 0);
+  }
+  return { totalUnits, eventCount };
+}
+
 export type HourlyUsageSample = { timestamp: string; energyKwh: number };
 
 /** Hourly usage totals in kWh; source events store energy in milli-kWh. */

@@ -154,3 +154,15 @@ Channel lifecycle tests cover:
 - Dispute with a higher-nonce update replacing a stale settlement.
 - Rejection of stale, replayed, or improperly signed updates.
 - Cooperative close and fund distribution correctness.
+## Per-channel dispute timeout (Issue #1323)
+
+New channels may provide `dispute_timeout_ledgers` when they are opened. The
+value must be within the contract's inclusive `MIN_DISPUTE_TIMEOUT` and
+`MAX_DISPUTE_TIMEOUT` bounds and is stored on the channel, so high-value
+enterprise channels can use a longer protection window than consumer
+micro-payment channels. Settlement and dispute checks use the channel's own
+timeout rather than a single global value.
+
+Recommended starting points are a shorter timeout of roughly 1,000 ledgers
+for consumer channels and 10,000–40,000 ledgers for enterprise channels,
+subject to the network's ledger cadence and the value at risk.

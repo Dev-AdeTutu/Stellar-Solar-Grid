@@ -350,6 +350,8 @@ const REP_ON_TIME_WINDOW_SECS: u64 = 3 * SECONDS_PER_DAY;
 /// Minimum number of recorded payments before a score is considered
 /// meaningful; below this the score is scaled down proportionally.
 const REP_MIN_PAYMENTS: u32 = 3;
+const DECAY_RATE_PER_1000_LEDGERS: u32 = 1;
+const MINIMUM_SCORE: u32 = 10;
 
 // ── Blockchain state channels (#1045) ────────────────────────────────────────
 
@@ -357,6 +359,8 @@ const REP_MIN_PAYMENTS: u32 = 3;
 const CHANNEL_COUNT: Symbol = symbol_short!("CH_CNT");
 /// Default dispute window (seconds) during which a close can be challenged.
 const DEFAULT_CHANNEL_DISPUTE_SECS: u64 = 24 * 60 * 60;
+const MIN_DISPUTE_TIMEOUT_LEDGERS: u64 = 1;
+const MAX_DISPUTE_TIMEOUT_LEDGERS: u64 = 43_200;
 /// Maximum number of off-chain updates retained per channel for dispute
 /// resolution. Older updates are pruned; only the latest state matters for
 /// settlement, but a bounded history lets a challenger prove misbehaviour.
@@ -507,6 +511,7 @@ pub struct ReputationRecord {
     pub total_bucket_volume: i128,
     /// Timestamp of the most recent payment.
     pub last_payment_at: u64,
+    pub last_activity_ledger: u64,
     /// Timestamp of the first recorded payment.
     pub first_payment_at: u64,
     /// Bounded ring buffer of recent payment entries.
@@ -978,6 +983,7 @@ pub struct Channel {
     pub dispute_deadline: u64,
     /// Length of the dispute window for this channel.
     pub dispute_secs: u64,
+    pub dispute_timeout_ledgers: u64,
     /// Set when a close has been challenged.
     pub challenged_by: Option<Address>,
     /// Reason hash supplied by the challenger, if any.
@@ -1460,6 +1466,7 @@ impl SolarGridContract {
             opened_at: now,
             dispute_deadline: 0,
             dispute_secs: dispute_secs.unwrap_or(DEFAULT_CHANNEL_DISPUTE_SECS),
+            dispute_timeout_ledgers: 0,
             challenged_by: None,
             challenge_reason: None,
         };
@@ -1494,6 +1501,15 @@ impl SolarGridContract {
             (EVT_NS, symbol_short!("ch_open"), id),
             (payer, payee, deposit),
         );
+        Ok(id)
+    }
+
+    pub fn open_channel_with_timeout(env: Env, payer: Address, payee: Address, deposit: i128, dispute_timeout_ledgers: u64) -> Result<u64, ContractError> {
+        if dispute_timeout_ledgers < MIN_DISPUTE_TIMEOUT_LEDGERS || dispute_timeout_ledgers > MAX_DISPUTE_TIMEOUT_LEDGERS { return Err(ContractError::InvalidConfiguration); }
+        let id = Self::open_channel(env.clone(), payer, payee, deposit, Some(dispute_timeout_ledgers))?;
+        let mut channel: Channel = env.storage().persistent().get(&DataKey::Channel(id)).unwrap();
+        channel.dispute_timeout_ledgers = dispute_timeout_ledgers;
+        env.storage().persistent().set(&DataKey::Channel(id), &channel);
         Ok(id)
     }
 
@@ -1569,7 +1585,11 @@ impl SolarGridContract {
 
         let now = env.ledger().timestamp();
         channel.status = ChannelStatus::Closing;
-        channel.dispute_deadline = now.saturating_add(channel.dispute_secs);
+        channel.dispute_deadline = if channel.dispute_timeout_ledgers > 0 {
+            (env.ledger().sequence() as u64).saturating_add(channel.dispute_timeout_ledgers)
+        } else {
+            now.saturating_add(channel.dispute_secs)
+        };
         env.storage()
             .persistent()
             .set(&DataKey::Channel(channel_id), &channel);
@@ -1600,7 +1620,12 @@ impl SolarGridContract {
         if channel.status != ChannelStatus::Closing {
             return Err(ContractError::ChannelNotInDispute);
         }
-        if env.ledger().timestamp() > channel.dispute_deadline {
+        let dispute_elapsed = if channel.dispute_timeout_ledgers > 0 {
+            (env.ledger().sequence() as u64) > channel.dispute_deadline
+        } else {
+            env.ledger().timestamp() > channel.dispute_deadline
+        };
+        if dispute_elapsed {
             return Err(ContractError::ChannelDisputePeriodElapsed);
         }
         if challenger != channel.payer && challenger != channel.payee {
@@ -1667,7 +1692,12 @@ impl SolarGridContract {
         if channel.status != ChannelStatus::Closing {
             return Err(ContractError::ChannelNotOpen);
         }
-        if env.ledger().timestamp() < channel.dispute_deadline {
+        let dispute_active = if channel.dispute_timeout_ledgers > 0 {
+            (env.ledger().sequence() as u64) < channel.dispute_deadline
+        } else {
+            env.ledger().timestamp() < channel.dispute_deadline
+        };
+        if dispute_active {
             return Err(ContractError::ChannelDisputePeriodActive);
         }
         Self::settle_channel_internal(&env, channel)
@@ -5300,6 +5330,7 @@ impl SolarGridContract {
         }
         record.total_bucket_volume = record.total_bucket_volume.saturating_add(bucket);
         record.last_payment_at = now;
+        record.last_activity_ledger = env.ledger().sequence();
 
         let entry = ReputationPayment {
             timestamp: now,
@@ -5319,7 +5350,7 @@ impl SolarGridContract {
         record.history.push_back(entry);
 
         env.storage().persistent().set(&key, &record);
-        let score = Self::compute_reputation_score(&record, now);
+        let score = Self::decayed_reputation_score(&record, Self::compute_reputation_score(&record, now), env.ledger().sequence());
         env.events().publish(
             (EVT_NS, symbol_short!("rep_pay"), subject),
             (record.payment_count, score),
@@ -5336,7 +5367,7 @@ impl SolarGridContract {
             .get(&key)
             .ok_or(ContractError::ReputationNotFound)?;
         let now = env.ledger().timestamp();
-        let score = Self::compute_reputation_score(&record, now);
+        let score = Self::decayed_reputation_score(&record, Self::compute_reputation_score(&record, now), env.ledger().sequence());
         Ok(ReputationScore {
             score,
             payment_count: record.payment_count,
@@ -5411,6 +5442,12 @@ impl SolarGridContract {
         final_score.min(100) as u32
     }
 
+    fn decayed_reputation_score(record: &ReputationRecord, base_score: u32, current_ledger: u32) -> u32 {
+        let elapsed = (current_ledger as u64).saturating_sub(record.last_activity_ledger);
+        let decay = (elapsed / 1_000).saturating_mul(DECAY_RATE_PER_1000_LEDGERS as u64) as u32;
+        base_score.saturating_sub(decay).max(if record.payment_count > 0 { MINIMUM_SCORE } else { 0 })
+    }
+
     /// Round `amount` down to a coarse power-of-ten bucket so exact payment
     /// amounts are never persisted on-chain.
     fn bucket_amount(amount: i128) -> i128 {
@@ -5431,6 +5468,7 @@ impl SolarGridContract {
                 on_time_count: 0,
                 total_bucket_volume: 0,
                 last_payment_at: 0,
+                last_activity_ledger: 0,
                 first_payment_at: 0,
                 history: Vec::new(env),
             })
