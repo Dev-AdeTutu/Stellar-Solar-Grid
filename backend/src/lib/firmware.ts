@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { registerDatabase } from './database';
+import { recordMeterEventSafely } from './meterEvents.js';
 
 export type FirmwareUpdateStatus =
   | 'pending'
@@ -329,6 +330,7 @@ export function recordUpdateStatus(
        WHERE id = ?`,
     )
     .run(status, startedAt, completedAt, error ?? null, existing.id);
+  recordMeterEventSafely({ meterId, eventType: "firmware_update", dedupeKey: `firmware:${existing.id}:${status}`, payload: { updateId: existing.id, firmwareVersionId: existing.firmware_version_id, status, error: error ?? null } });
 
   return {
     ...existing,
@@ -362,6 +364,7 @@ export function rollbackUpdate(meterId: string): FirmwareUpdate | null {
        WHERE id = ?`,
     )
     .run(now, existing.id);
+  recordMeterEventSafely({ meterId, eventType: "firmware_update", dedupeKey: `firmware:${existing.id}:rolled_back`, payload: { updateId: existing.id, firmwareVersionId: existing.firmware_version_id, status: "rolled_back" } });
 
   return {
     ...existing,

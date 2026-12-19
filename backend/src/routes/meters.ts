@@ -37,6 +37,7 @@ import {
 import { getBatteryStats } from "../lib/batteryStats.js";
 import { getEdgeStatus } from "../lib/edgeComputing.js";
 import { getTamperHistory } from "../lib/tamperDetection.js";
+import { decodeMeterEventCursor, getMeterEvents, recordMeterEventSafely } from "../lib/meterEvents.js";
 import { filterMeters, paginateMeters, parseMeterPagination, buildMeterListPage } from "../lib/meterList.js";
 import { batchDeactivateMeters, MAX_BATCH_SIZE } from "../lib/batchDeactivate.js";
 import {
@@ -974,6 +975,13 @@ export function createMeterRouter(stellar: StellarService) {
       // deactivated meter's relay to switch off (best-effort).
       for (const result of aggregate.results) {
         if (!result.success) continue;
+        const transactionHash = aggregate.chunks.find((chunk) => chunk.meter_ids.includes(result.meter_id))?.hash;
+        recordMeterEventSafely({
+          meterId: result.meter_id,
+          eventType: "deactivation",
+          dedupeKey: transactionHash ? `deactivation:${transactionHash}:${result.meter_id}` : undefined,
+          payload: { transactionHash: transactionHash ?? null, source: "admin-batch" },
+        });
         try {
           getMqttClient().publish(
             `solargrid/meters/${result.meter_id}/control`,
@@ -1021,7 +1029,8 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
         StellarSdk.nativeToScVal(false, { type: "bool" }),
       ]);
-      
+      recordMeterEventSafely({ meterId, eventType: "deactivation", dedupeKey: `deactivation:${hash}`, payload: { transactionHash: hash, source: "admin" } });
+
       try {
         const mqttClient = getMqttClient();
         mqttClient.publish(
@@ -1054,6 +1063,7 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
         StellarSdk.nativeToScVal(true, { type: "bool" }),
       ]);
+      recordMeterEventSafely({ meterId, eventType: "activation", dedupeKey: `activation:${hash}`, payload: { transactionHash: hash, source: "admin" } });
       res.json({ hash, meter_id: meterId, active: true });
     }),
   );
@@ -1267,90 +1277,75 @@ export function createMeterRouter(stellar: StellarService) {
     }
   });
 
-  /** GET /api/meters/:id/events — paginated on-chain events for a single meter */
-  meterRouter.get(
-    "/:id/events",
-    asyncHandler(async (req, res) => {
-      const meterId = req.params.id;
-      const page = Math.max(1, parseInt((req.query.page as string) ?? "1", 10));
-      const limit = Math.min(
-        50,
-        Math.max(1, parseInt((req.query.limit as string) ?? "20", 10)),
-      );
-      const days = Math.min(
-        90,
-        Math.max(1, parseInt((req.query.days as string) ?? "30", 10)),
-      );
+  /** GET /api/meters/:id/events — structured cursor timeline, with legacy page/days compatibility */
+  meterRouter.get("/:id/events", asyncHandler(async (req, res) => {
+    const meterId = req.params.id;
+    const legacyPagination = req.query.page !== undefined || req.query.days !== undefined;
 
-      // Check if meter exists
+    // Keep existing callers on the Soroban event response contract when they
+    // explicitly use its page/days parameters; new callers use SQLite cursors.
+    if (legacyPagination) {
+      const page = Math.max(1, parseInt((req.query.page as string) ?? "1", 10));
+      const legacyLimit = Math.min(50, Math.max(1, parseInt((req.query.limit as string) ?? "20", 10)));
+      const days = Math.min(90, Math.max(1, parseInt((req.query.days as string) ?? "30", 10)));
       try {
-        await stellar.query("get_meter", [
-          StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
-        ]);
+        await stellar.query("get_meter", [StellarSdk.nativeToScVal(meterId, { type: "symbol" })]);
       } catch {
         return res.status(404).json({ error: "Meter not found", code: "NOT_FOUND" });
       }
-
       try {
-        // Query Soroban RPC for contract events filtered by meter ID
-        const EVT_NS = StellarSdk.xdr.ScVal.scvSymbol("solargrid").toXDR("base64");
+        const namespace = StellarSdk.xdr.ScVal.scvSymbol("solargrid").toXDR("base64");
         const meterTopic = StellarSdk.nativeToScVal(meterId, { type: "symbol" }).toXDR("base64");
-
         const response = await (stellar.server as any).getEvents({
           startLedger: 1,
-          filters: [
-            {
-              type: "contract",
-              contractIds: [stellar.contractId],
-              topics: [
-                [EVT_NS],
-                [],
-                [meterTopic], // Filter by meter ID in topic[2]
-              ],
-            },
-          ],
+          filters: [{ type: "contract", contractIds: [stellar.contractId], topics: [[namespace], [], [meterTopic]] }],
           limit: 1000,
         });
-
         const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
         const events: any[] = [];
-
         for (const event of response?.events ?? []) {
           try {
             const parsed = parseContractEvent(event);
-            if (parsed && new Date(parsed.timestamp).getTime() >= cutoff) {
-              events.push(parsed);
-            }
+            if (parsed && new Date(parsed.timestamp).getTime() >= cutoff) events.push(parsed);
           } catch {
-            // skip malformed events
+            // Skip malformed legacy Soroban events.
           }
         }
-
-        // Sort by timestamp descending (newest first)
-        events.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-
+        events.sort((left, right) => new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime());
         const total = events.length;
-        const start = (page - 1) * limit;
-        const paginated = events.slice(start, start + limit);
-
+        const start = (page - 1) * legacyLimit;
         return res.json({
-          events: paginated,
-          pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+          events: events.slice(start, start + legacyLimit),
+          pagination: { page, limit: legacyLimit, total, pages: Math.ceil(total / legacyLimit) },
         });
-      } catch (err: any) {
-        if (err?.code === "RPC_ERROR" || err?.isRpcError) {
-          return res.status(502).json({
-            error: err.message ?? "RPC request failed",
-            code: "RPC_ERROR",
-          });
+      } catch (error: any) {
+        if (error?.code === "RPC_ERROR" || error?.isRpcError) {
+          return res.status(502).json({ error: error.message ?? "RPC request failed", code: "RPC_ERROR" });
         }
-        return res.status(500).json({
-          error: err.message ?? "Failed to fetch events",
-          code: "INTERNAL_ERROR",
-        });
+        return res.status(500).json({ error: error?.message ?? "Failed to fetch events", code: "INTERNAL_ERROR" });
       }
-    }),
-  );
+    }
+
+    const limit = Number(req.query.limit ?? 50);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return res.status(400).json({ error: "limit must be an integer between 1 and 100", code: "VALIDATION_ERROR" });
+    }
+    const before = req.query.before;
+    if (before !== undefined && (typeof before !== "string" || before.length > 128 || decodeMeterEventCursor(before) === null)) {
+      return res.status(400).json({ error: "before must be a valid cursor", code: "VALIDATION_ERROR" });
+    }
+    try {
+      await stellar.query("get_meter", [StellarSdk.nativeToScVal(meterId, { type: "symbol" })]);
+    } catch {
+      return res.status(404).json({ error: "Meter not found", code: "NOT_FOUND" });
+    }
+    try {
+      return res.json({ meter_id: meterId, ...getMeterEvents({ meterId, limit, before: before as string | undefined }) });
+    } catch (error) {
+      logger.error("Failed to load meter event timeline", { meterId, error });
+      return res.status(500).json({ error: "Failed to load meter events", code: "INTERNAL_ERROR" });
+    }
+  }));
 
   /** POST /api/meters/:id/set-daily-limit — admin sets daily spending limit for a meter */
   meterRouter.post(

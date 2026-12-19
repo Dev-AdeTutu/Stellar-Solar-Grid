@@ -8,6 +8,7 @@ pub enum TargetChain {
     Ethereum,
     Polygon,
     Arbitrum,
+    PolygonZkEvmCardona,
 }
 
 #[contracttype]
@@ -153,7 +154,7 @@ impl CrossChainBridgeContract {
         amount
     }
 
-    /// Execute a cross-chain solar meter bill payment originating from Ethereum, Polygon, or Arbitrum
+    /// Execute a cross-chain solar meter bill payment originating from Ethereum, Polygon, Arbitrum, or Polygon zkEVM Cardona
     pub fn cross_chain_payment(
         env: Env,
         payer: Address,
@@ -181,7 +182,7 @@ impl CrossChainBridgeContract {
         receipt
     }
 
-    /// Calculate unified token balance across Stellar, Ethereum, Polygon, and Arbitrum
+    /// Calculate unified token balance across Stellar and all supported EVM destinations
     pub fn unified_balance(env: Env, account: Address, native_stellar_balance: i128) -> i128 {
         let eth: i128 = env
             .storage()
@@ -196,9 +197,14 @@ impl CrossChainBridgeContract {
         let arb: i128 = env
             .storage()
             .instance()
-            .get(&DataKey::WrappedBalance(account, TargetChain::Arbitrum))
+            .get(&DataKey::WrappedBalance(account.clone(), TargetChain::Arbitrum))
             .unwrap_or(0);
-        native_stellar_balance + eth + poly + arb
+        let zk_evm: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::WrappedBalance(account, TargetChain::PolygonZkEvmCardona))
+            .unwrap_or(0);
+        native_stellar_balance + eth + poly + arb + zk_evm
     }
 
     fn require_not_paused(env: &Env) {

@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
 import { keccak256 } from 'ethers';
 
-export type SupportedChain = 'Stellar' | 'Ethereum' | 'Polygon' | 'Arbitrum';
+export type SupportedChain = 'Stellar' | 'Ethereum' | 'Polygon' | 'Arbitrum' | 'PolygonZkEvm';
+
+export const POLYGON_ZKEVM_CARDONA_CHAIN_ID = Number(process.env.NEXT_PUBLIC_POLYGON_ZK_CHAIN_ID ?? 2442);
+export const POLYGON_ZKEVM_CARDONA_RPC_URL = process.env.NEXT_PUBLIC_POLYGON_ZK_RPC_URL ?? "https://rpc.cardona.zkevm-rpc.com";
 
 /**
  * Validates an Ethereum address against the EIP-55 mixed-case checksum.
@@ -9,9 +12,9 @@ export type SupportedChain = 'Stellar' | 'Ethereum' | 'Polygon' | 'Arbitrum';
  */
 export const validateEthereumAddress = (address: string): string | null => {
   const trimmed = address.trim();
-  if (!trimmed) return 'Ethereum address is required.';
+  if (!trimmed) return 'EVM address is required.';
   if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) {
-    return 'Ethereum address must be 42 characters: 0x followed by 40 hex digits.';
+    return 'EVM address must be 42 characters: 0x followed by 40 hex digits.';
   }
 
   const body = trimmed.slice(2);
@@ -42,6 +45,7 @@ export const CrossChainBridgePortal: React.FC = () => {
     Ethereum: 620,
     Polygon: 890,
     Arbitrum: 240,
+    PolygonZkEvm: 0,
   });
   const [amount, setAmount] = useState<number>(100);
   const [meterId, setMeterId] = useState<string>('MTR-SOLAR-8821');
@@ -54,7 +58,7 @@ export const CrossChainBridgePortal: React.FC = () => {
 
   const unifiedBalance = Object.values(balances).reduce((acc, v) => acc + v, 0);
 
-  const requiresEthereumAddress = selectedChain === 'Ethereum';
+  const requiresEthereumAddress = selectedChain !== 'Stellar';
 
   const isAddressValid = (): boolean => {
     if (!requiresEthereumAddress) return true;
@@ -109,7 +113,7 @@ export const CrossChainBridgePortal: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold">Cross-Chain Solar Bridge</h1>
           <p className="text-sm text-gray-600">
-            Wrap/unwrap SOLAR tokens and pay meter bills across Stellar, Ethereum, Polygon, and Arbitrum
+            Wrap/unwrap SOLAR tokens and pay meter bills across Stellar, Ethereum, Polygon, Arbitrum, and Polygon zkEVM Cardona
           </p>
         </div>
         <div className="bg-indigo-50 border border-indigo-200 rounded px-4 py-2">
@@ -118,8 +122,12 @@ export const CrossChainBridgePortal: React.FC = () => {
         </div>
       </header>
 
+      {selectedChain === 'PolygonZkEvm' && <p role="status" className="rounded border border-amber-500/40 bg-amber-950/30 p-3 text-sm text-amber-200">
+        Polygon zkEVM is deprecated. Cardona testnet (chain ID {POLYGON_ZKEVM_CARDONA_CHAIN_ID}) may no longer produce blocks; balances shown here are local demo data and no live transactions are submitted. Configured RPC: {POLYGON_ZKEVM_CARDONA_RPC_URL}
+      </p>}
+
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {(['Stellar', 'Ethereum', 'Polygon', 'Arbitrum'] as SupportedChain[]).map((chain) => (
+        {(['Stellar', 'Ethereum', 'Polygon', 'Arbitrum', 'PolygonZkEvm'] as SupportedChain[]).map((chain) => (
           <button
             key={chain}
             onClick={() => setSelectedChain(chain)}
@@ -127,7 +135,7 @@ export const CrossChainBridgePortal: React.FC = () => {
               selectedChain === chain ? 'ring-2 ring-indigo-600 bg-indigo-50/40' : 'bg-white'
             }`}
           >
-            <span className="text-xs text-gray-500 block">{chain} Network</span>
+            <span className="text-xs text-gray-500 block">{chain === 'PolygonZkEvm' ? 'Polygon zkEVM Cardona' : chain} Network</span>
             <span className="text-lg font-semibold">{balances[chain]} SOLAR</span>
           </button>
         ))}
@@ -146,11 +154,12 @@ export const CrossChainBridgePortal: React.FC = () => {
               <option value="Ethereum">Ethereum (ERC-20 wSOLAR)</option>
               <option value="Polygon">Polygon PoS (wSOLAR)</option>
               <option value="Arbitrum">Arbitrum One (wSOLAR)</option>
+              <option value="PolygonZkEvm">Polygon zkEVM Cardona Testnet (wSOLAR)</option>
               <option value="Stellar">Stellar Soroban (Native SOLAR)</option>
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium mb-1">Ethereum Address (EIP-55)</label>
+            <label className="block text-xs font-medium mb-1">EVM Address (EIP-55)</label>
             <input
               value={ethereumAddress}
               onChange={(e) => {

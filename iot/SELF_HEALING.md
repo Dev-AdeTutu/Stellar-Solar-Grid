@@ -412,3 +412,10 @@ For questions or issues with the self-healing system:
 **Last Updated**: 2025-07-15  
 **Version**: 1.0.0  
 **Maintainer**: IoT Systems Team
+
+
+## Bridge process heartbeat recovery (#1317)
+
+The ingestion bridge writes its per-process last-seen timestamp to Redis using the key `iot:bridge:last-seen:<pid>`. It refreshes the key every `HEARTBEAT_TIMEOUT_MS / 3` (capped at 10 seconds); the self-healing monitor checks it at `SELF_HEALING_CHECK_INTERVAL_MS` and restarts the bridge when the timestamp is missing or older than `HEARTBEAT_TIMEOUT_MS` (default 30,000 ms). A failed restart is retried up to `MAX_RESTART_RETRIES` (default 3), then escalated through the existing audit/logging path. Redis values use the existing cache wrapper's in-memory fallback if Redis is unavailable; production multi-process deployments should configure a shared `REDIS_URL`.
+
+The bridge owns and clears its heartbeat, flush, federated-training, and contract-event polling timers during restart. MQTT reconnect backoff remains responsible for transient broker disconnects; process heartbeat recovery is a separate safeguard. The health monitor runs in the same Node.js process and therefore cannot recover a completely crashed process—the container/process supervisor must still restart the backend itself.

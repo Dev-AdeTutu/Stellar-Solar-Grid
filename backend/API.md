@@ -577,3 +577,12 @@ Other notes for this release:
 ## Lifespan, Shadows, Forecast Dashboard (#1079, #1081, #1082)
 
 See `backend/LIFESPAN.md`, `backend/SHADOWS.md` and `frontend/FORECASTING.md`.
+
+
+## Meter audit timeline (#1314)
+
+`GET /api/meters/:id/events?limit=50&before=<cursor>` returns structured events from the meter audit store in newest-first order. `limit` defaults to 50 and must be 1–100. Pass the response's `nextCursor` as `before` to fetch the next page. The response shape is `{ "events": [...], "nextCursor": "..." | null, "hasMore": boolean }`.
+
+## Weekly health digest (#1315)
+
+The provider-local weekly email is configured by `PROVIDER_NOTIFICATION_EMAIL` and IANA `PROVIDER_TIMEZONE`; it runs Monday at 06:00 local time. `POST /api/admin/reports/health/preview` requires admin auth and a JSON body such as `{ "to": "operator@example.com" }`; it sends a one-off preview and does not claim the scheduled weekly digest slot.
