@@ -8,6 +8,7 @@ import { logger } from "./logger.js";
 import { getMqttClient } from "../iot/mqttClient.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { recordMeterEventSafely } from "./meterEvents.js";
+import { getMeterLocationIndex } from "./meterMetadataIndex.js";
 
 export type TamperEvent = {
   id: number;
@@ -70,6 +71,83 @@ function isTamperSignal(value: unknown): boolean {
   return value === true || value === 1 || value === "1" || value === "true" || value === "detected" || value === "tamper";
 }
 
+/** Number of tamper events inside the window that makes a tamper "sustained" (#1308). */
+const TAMPER_SUSTAINED_COUNT = Number(process.env.TAMPER_SUSTAINED_COUNT ?? 3);
+const TAMPER_SUSTAINED_WINDOW_MS = Number(process.env.TAMPER_SUSTAINED_WINDOW_MS ?? 5 * 60 * 1000);
+const TAMPER_WEBHOOK_ATTEMPTS = 3;
+const TAMPER_WEBHOOK_BASE_DELAY_MS = Number(process.env.TAMPER_WEBHOOK_BASE_DELAY_MS ?? 1000);
+const lastSustainedNotice = new Map<string, number>();
+
+export type SustainedTamperPayload = {
+  meter_id: string;
+  event: "sustained_tamper";
+  count: number;
+  first_seen: string;
+  last_seen: string;
+  location: string | null;
+};
+
+/**
+ * POST the sustained-tamper payload to `TAMPER_WEBHOOK_URL`, retrying up to 3
+ * times with exponential back-off (1s, 2s by default). Resolves to whether any
+ * attempt succeeded; never throws.
+ */
+export async function deliverTamperWebhook(url: string, payload: SustainedTamperPayload): Promise<boolean> {
+  const body = JSON.stringify(payload);
+  for (let attempt = 1; attempt <= TAMPER_WEBHOOK_ATTEMPTS; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok) return true;
+      logger.warn("Tamper webhook returned non-2xx", { meterId: payload.meter_id, status: res.status, attempt });
+    } catch (error) {
+      logger.warn("Tamper webhook delivery failed", { meterId: payload.meter_id, attempt, error });
+    }
+    if (attempt < TAMPER_WEBHOOK_ATTEMPTS) {
+      await new Promise((resolve) => setTimeout(resolve, TAMPER_WEBHOOK_BASE_DELAY_MS * 2 ** (attempt - 1)));
+    }
+  }
+  return false;
+}
+
+/**
+ * After a new tamper event, notify `TAMPER_WEBHOOK_URL` when the meter has
+ * 3+ events inside the last 5 minutes. At most one notice is sent per window so
+ * a continuing burst does not re-notify on every event.
+ */
+function notifySustainedTamper(meterId: string, detectedAt: string): void {
+  const url = process.env.TAMPER_WEBHOOK_URL;
+  if (!url) return;
+  const end = Date.parse(detectedAt);
+  const since = new Date(end - TAMPER_SUSTAINED_WINDOW_MS).toISOString();
+  const rows = db()
+    .prepare("SELECT detected_at FROM meter_tamper_events WHERE meter_id = ? AND detected_at >= ? AND detected_at <= ? ORDER BY detected_at ASC")
+    .all(meterId, since, detectedAt) as { detected_at: string }[];
+  if (rows.length < TAMPER_SUSTAINED_COUNT) return;
+  const lastNotice = lastSustainedNotice.get(meterId);
+  if (lastNotice !== undefined && end - lastNotice < TAMPER_SUSTAINED_WINDOW_MS) return;
+  lastSustainedNotice.set(meterId, end);
+  let location: string | null = null;
+  try { location = getMeterLocationIndex(meterId); } catch { /* location is optional */ }
+  const payload: SustainedTamperPayload = {
+    meter_id: meterId,
+    event: "sustained_tamper",
+    count: rows.length,
+    first_seen: rows[0].detected_at,
+    last_seen: rows[rows.length - 1].detected_at,
+    location,
+  };
+  void deliverTamperWebhook(url, payload);
+}
+
+export function resetSustainedTamperNotices(): void {
+  lastSustainedNotice.clear();
+}
+
 export async function processTamperEvent(
   meterId: string,
   payload: Buffer | string | Record<string, unknown>,
@@ -125,6 +203,7 @@ export async function processTamperEvent(
     catch (error) { logger.warn("Provider tamper webhook delivery failed", { meterId, error }); }
   }
   logger.warn("Meter tamper detected and meter disabled", { event: "meter_tamper_detected", meterId, detectedAt, disabled });
+  notifySustainedTamper(meterId, detectedAt);
   return event;
 }
 
