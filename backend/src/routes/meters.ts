@@ -1,4 +1,6 @@
 import { Router } from "express";
+import { touchMeterActivity } from "../lib/meterHealth.js";
+import { resolveMeterLocation, saveMeterLocation, LocationError } from "../lib/meterGeo.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { StellarService, server } from "../lib/stellar.js";
@@ -982,6 +984,7 @@ export function createMeterRouter(stellar: StellarService) {
           dedupeKey: transactionHash ? `deactivation:${transactionHash}:${result.meter_id}` : undefined,
           payload: { transactionHash: transactionHash ?? null, source: "admin-batch" },
         });
+        touchMeterActivity(result.meter_id); // #1305
         try {
           getMqttClient().publish(
             `solargrid/meters/${result.meter_id}/control`,
@@ -1030,6 +1033,7 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(false, { type: "bool" }),
       ]);
       recordMeterEventSafely({ meterId, eventType: "deactivation", dedupeKey: `deactivation:${hash}`, payload: { transactionHash: hash, source: "admin" } });
+      touchMeterActivity(meterId); // #1305
 
       try {
         const mqttClient = getMqttClient();
@@ -1064,6 +1068,7 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(true, { type: "bool" }),
       ]);
       recordMeterEventSafely({ meterId, eventType: "activation", dedupeKey: `activation:${hash}`, payload: { transactionHash: hash, source: "admin" } });
+      touchMeterActivity(meterId); // #1305
       res.json({ hash, meter_id: meterId, active: true });
     }),
   );
@@ -1391,12 +1396,29 @@ export function createMeterRouter(stellar: StellarService) {
     requireAdminKey,
     validateRequest({ body: RegisterMeterSchema }),
     asyncHandler(async (req, res) => {
-      const { meter_id, owner } = req.body;
+      const { meter_id, owner, location_lat, location_lng } = req.body;
+
+      // #1307: validate + reverse-geocode before spending an on-chain transaction
+      let location;
+      if (location_lat !== undefined) {
+        try {
+          location = await resolveMeterLocation(location_lat, location_lng);
+        } catch (err) {
+          if (err instanceof LocationError) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+          }
+          throw err;
+        }
+      }
 
       const hash = await stellar.invoke("register_meter", [
         StellarSdk.nativeToScVal(meter_id, { type: "symbol" }),
         StellarSdk.nativeToScVal(owner, { type: "address" }),
       ]);
+      if (location) {
+        saveMeterLocation(meter_id, location);
+        return res.json({ hash, location: { country: location.country, region: location.region } });
+      }
       res.json({ hash });
     }),
   );

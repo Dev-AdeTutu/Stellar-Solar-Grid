@@ -11,7 +11,7 @@
 import { handleHeartbeatMessage } from "../lib/meterHealth.js";
 import { handleDeviceTelemetry } from "../lib/deviceRegistry.js";
 import { handleBatteryTelemetry } from "../lib/battery.js";
-import { handleFirmwareStatusMessage } from "../lib/firmware.js";
+import { handleFirmwareStatusMessage, handleFirmwareProgressMessage } from "../lib/firmware.js";
 import { processOperationalMessage, registeredMeter, stopMeterOperations } from "./meterOperations.js";
 import { DeviceIdSchema, SourceUsageSchema } from "./telemetrySchemas.js";
 import mqtt from "mqtt";
@@ -66,6 +66,7 @@ const LOCATION_TOPIC = "solargrid/meters/+/location";
 // Issue #1047: meters publish their actual curtailed load here during a DR event.
 const DR_CURTAILMENT_TOPIC = "solargrid/meters/+/dr/curtailment";
 const TAMPER_TOPIC = "solargrid/meters/+/tamper";
+const FIRMWARE_PROGRESS_TOPIC = "solargrid/meters/+/firmware/progress";
 const MAX_REPLAY_LEDGERS = Number(process.env.MAX_REPLAY_LEDGERS ?? 1000);
 
 // Issue #1046: how often each meter trains locally and ships its update.
@@ -1143,6 +1144,7 @@ function startMqttBridge() {
     subscribeOnce(LOCATION_TOPIC, 1, "location");
     subscribeOnce(DR_CURTAILMENT_TOPIC, 1, "DR curtailment");
     subscribeOnce(TAMPER_TOPIC, 2, "tamper");
+    subscribeOnce(FIRMWARE_PROGRESS_TOPIC, 1, "firmware progress");
     // Issue #1047: (re)apply any active DR event on connect so curtailment
     // survives a bridge restart mid-event.
     void enforceActiveDrEvent().catch((err) => {
@@ -1176,7 +1178,11 @@ function startMqttBridge() {
     }
     if (segments[3] === "firmware") {
       try {
-        await handleFirmwareStatusMessage(segments[2], payload);
+        if (segments[4] === "progress") {
+          handleFirmwareProgressMessage(segments[2], payload);
+        } else {
+          await handleFirmwareStatusMessage(segments[2], payload);
+        }
       } catch (err) {
         logger.error("Firmware status handling failed", { topic, err });
       }

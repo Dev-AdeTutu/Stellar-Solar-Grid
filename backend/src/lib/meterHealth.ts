@@ -94,6 +94,22 @@ export const STALE_AFTER_MS = Number(
 
 const meters = new Map<string, MeterHealthState>();
 
+/**
+ * Refresh a meter's last-activity timestamp after a relay state change (#1305).
+ * An admin toggle (or payment-driven reactivation) proves the meter is being
+ * driven right now, so a stale heartbeat must not keep it flagged yellow/red.
+ * Unlike a real heartbeat this does not touch the heartbeat/error counters.
+ */
+export function touchMeterActivity(meterId: string, now = Date.now()): void {
+  const state = meters.get(meterId);
+  if (!state) {
+    recordHeartbeat(meterId, { receivedAt: now });
+    return;
+  }
+  state.lastHeartbeat = Math.max(state.lastHeartbeat, now);
+  state.alerted = false;
+}
+
 export function recordHeartbeat(meterId: string, input: HeartbeatInput = {}): MeterHealthState {
   const now = input.receivedAt ?? Date.now();
   let state = meters.get(meterId);

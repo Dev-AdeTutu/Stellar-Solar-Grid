@@ -153,6 +153,8 @@ import { impactRouter } from "./routes/impact.js";
 import { rateLimitTiersRouter } from "./routes/rateLimitTiers.js";
 import { tieredRateLimiter } from "./middleware/tieredRateLimit.js";
 import { shadowsRouter } from "./routes/shadows.js";
+import { meterFirmwareRouter } from "./routes/meterFirmware.js";
+import { adminBulkRegisterRouter } from "./routes/adminBulkRegister.js";
 import { forecastDashboardRouter } from "./routes/forecastDashboard.js";
 // #1046: federated learning coordinator
 import { federatedRouter } from "./routes/federated.js";
@@ -347,6 +349,10 @@ app.use("/api/impact", impactRouter);
 app.use("/api/rate-limits", rateLimitTiersRouter);
 // #1081: meter device shadows (desired vs reported state)
 app.use("/api/shadows", tieredRateLimiter, shadowsRouter);
+// #1304: OTA firmware progress (GET /api/meters/:id/firmware/status)
+app.use("/api/meters", meterFirmwareRouter);
+// #1306: CSV / QR bulk meter registration
+app.use("/api/admin/meters", writeLimiter, adminBulkRegisterRouter);
 // #1082: 7-day energy forecasting dashboard
 app.use("/api/forecast-dashboard", tieredRateLimiter, forecastDashboardRouter);
 // #1046: federated learning (local training + privacy-preserving aggregation)
