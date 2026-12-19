@@ -12,6 +12,8 @@ import { handleHeartbeatMessage } from "../lib/meterHealth.js";
 import { handleDeviceTelemetry } from "../lib/deviceRegistry.js";
 import { handleBatteryTelemetry } from "../lib/battery.js";
 import { handleFirmwareStatusMessage } from "../lib/firmware.js";
+import { processOperationalMessage, registeredMeter, stopMeterOperations } from "./meterOperations.js";
+import { DeviceIdSchema, SourceUsageSchema } from "./telemetrySchemas.js";
 import mqtt from "mqtt";
 import { logger } from "../lib/logger.js";
 import {
@@ -44,7 +46,7 @@ import {
   isEdgeRuntimeAvailable,
   trainLocalModel,
   applyGlobalModel,
-} from "../lib/edgeRuntime.js";
+} from "./edgeRuntime.js";
 import {
   getActiveDrEvent,
   getDrEnrollment,
@@ -68,6 +70,16 @@ const MAX_REPLAY_LEDGERS = Number(process.env.MAX_REPLAY_LEDGERS ?? 1000);
 // Issue #1046: how often each meter trains locally and ships its update.
 const FL_TRAIN_INTERVAL_MS = Number(process.env.FL_TRAIN_INTERVAL_MS ?? 300_000);
 let flTrainIntervalHandle: ReturnType<typeof setInterval> | null = null;
+const HEARTBEAT_TIMEOUT_MS = Math.max(1, Number(process.env.HEARTBEAT_TIMEOUT_MS ?? 30_000));
+const MAX_RESTART_RETRIES = Math.max(1, Math.trunc(Number(process.env.MAX_RESTART_RETRIES ?? 3)));
+const BRIDGE_HEARTBEAT_INTERVAL_MS = Math.max(
+  10,
+  Math.min(1_000, Math.floor(HEARTBEAT_TIMEOUT_MS / 3)),
+);
+let bridgeHeartbeatHandle: ReturnType<typeof setInterval> | null = null;
+let bridgeWatchdogHandle: ReturnType<typeof setInterval> | null = null;
+let lastBridgeHeartbeatAt: number | null = null;
+let bridgeRestartFailures = 0;
 
 /** Issue #993: remote diagnostic commands a technician can trigger. */
 export const DIAGNOSTIC_COMMANDS = ["reboot", "self_test", "check_connectivity"] as const;
@@ -361,6 +373,7 @@ const FALLBACK_LOW_BALANCE_THRESHOLD = parseInt(
 // Module-scope batch state so shutdown and flush share the same buffer
 let pending: Reading[] = [];
 let flushIntervalHandle: ReturnType<typeof setInterval> | null = null;
+let contractEventIntervalHandle: ReturnType<typeof setInterval> | null = null;
 
 async function flush() {
   if (pending.length === 0) return;
@@ -407,6 +420,18 @@ export async function stopIoTBridge(): Promise<void> {
     clearInterval(flTrainIntervalHandle);
     flTrainIntervalHandle = null;
   }
+  if (bridgeHeartbeatHandle !== null) {
+    clearInterval(bridgeHeartbeatHandle);
+    bridgeHeartbeatHandle = null;
+  }
+  if (bridgeWatchdogHandle !== null) {
+    clearInterval(bridgeWatchdogHandle);
+    bridgeWatchdogHandle = null;
+  }
+  if (contractEventIntervalHandle !== null) {
+    clearInterval(contractEventIntervalHandle);
+    contractEventIntervalHandle = null;
+  }
   let flushed = false;
   if (pendingCount > 0) {
     await flush();
@@ -414,6 +439,10 @@ export async function stopIoTBridge(): Promise<void> {
   }
   logger.info("IoT bridge shutting down", { pendingCount, flushed });
   mqttClient?.end(true);
+  mqttClient = null;
+  lastBridgeHeartbeatAt = null;
+  bridgeRestartFailures = 0;
+  bridgeStarted = false;
 }
 
 // Note: shutdown is coordinated centrally in index.ts's SIGTERM/SIGINT
@@ -711,11 +740,13 @@ async function processSourceUsage(topic: string, raw: unknown): Promise<boolean>
   if (reading.energySource) energySources[reading.energySource] = reading.units;
   const event = await persistAndSubmitUsageEvent({ meterId, units: reading.units, cost: reading.cost,
     readingId: reading.readingId, energySources, sourceTopic: topic });
+  if (!event) return true; // Buffered in memory by usageEvents until SQLite is writable.
   if (event.on_chain_tx_hash) void checkAndNotifyLowBalance(meterId);
   // Durable submission worker owns retries; never enqueue this reading again for batch billing.
   return true;
 }
 
+export async function processMqttMessage(topic: string, payload: Buffer): Promise<void> {
   if (handleDiagnosticResultTopic(topic, payload)) return;
 
   const meterId = topic.split("/")[2];
@@ -776,6 +807,7 @@ async function processSourceUsage(topic: string, raw: unknown): Promise<boolean>
     cost,
     sourceTopic: topic,
   });
+  if (!event) return; // Buffered in memory by usageEvents until SQLite is writable.
 
   if (event.on_chain_tx_hash) {
     logger.info("Usage recorded on-chain", {
@@ -913,10 +945,72 @@ export function startIoTBridge() {
     return;
   }
   bridgeStarted = true;
+  lastBridgeHeartbeatAt = Date.now();
   startMqttBridge();
   startContractEventListener();
+  // Start the watchdog before its heartbeat source. If the event loop stalls,
+  // the overdue watchdog observes the stale timestamp before the pulse refreshes it.
+  bridgeWatchdogHandle = setInterval(() => checkBridgeHeartbeat(), BRIDGE_HEARTBEAT_INTERVAL_MS);
+  bridgeHeartbeatHandle = setInterval(() => recordBridgeHeartbeat(), BRIDGE_HEARTBEAT_INTERVAL_MS);
   // Issue #1046: periodically train locally and publish model updates.
   flTrainIntervalHandle = setInterval(runFederatedTrainingCycle, FL_TRAIN_INTERVAL_MS);
+}
+
+/** Refresh the in-process heartbeat; the watchdog detects delayed event-loop ticks. */
+export function recordBridgeHeartbeat(at = Date.now()): void {
+  if (bridgeStarted) lastBridgeHeartbeatAt = at;
+}
+
+/** Check bridge process liveness and restart its MQTT client when stale. */
+export function checkBridgeHeartbeat(now = Date.now()): boolean {
+  if (!bridgeStarted || lastBridgeHeartbeatAt === null) return false;
+  const ageMs = now - lastBridgeHeartbeatAt;
+  if (ageMs <= HEARTBEAT_TIMEOUT_MS) return false;
+
+  logger.error("IoT bridge heartbeat timed out; restarting MQTT bridge", {
+    event: "iot_bridge_heartbeat_timeout",
+    processId: process.pid,
+    lastSeenAt: new Date(lastBridgeHeartbeatAt).toISOString(),
+    ageMs,
+    timeoutMs: HEARTBEAT_TIMEOUT_MS,
+  });
+  try {
+    if (flushIntervalHandle !== null) {
+      clearInterval(flushIntervalHandle);
+      flushIntervalHandle = null;
+    }
+    mqttClient?.end(true);
+    startMqttBridge();
+    if (bridgeHeartbeatHandle === null) {
+      bridgeHeartbeatHandle = setInterval(() => recordBridgeHeartbeat(), BRIDGE_HEARTBEAT_INTERVAL_MS);
+    }
+    return true;
+  } catch (error) {
+    // Do not let a healthy timer pulse mask a failed restart. The independent
+    // watchdog will retry against the still-stale timestamp until recovery or
+    // the configured retry limit is reached.
+    if (bridgeHeartbeatHandle !== null) {
+      clearInterval(bridgeHeartbeatHandle);
+      bridgeHeartbeatHandle = null;
+    }
+    bridgeRestartFailures++;
+    logger.error("IoT bridge restart attempt failed", {
+      event: "iot_bridge_restart_failed",
+      processId: process.pid,
+      attempt: bridgeRestartFailures,
+      maxRetries: MAX_RESTART_RETRIES,
+      err: error,
+    });
+    if (bridgeRestartFailures >= MAX_RESTART_RETRIES) {
+      mqttReconnectExhausted.set(1);
+      logger.fatal("IoT bridge restart retries exhausted; exiting for supervisor recovery", {
+        processId: process.pid,
+        attempts: bridgeRestartFailures,
+      });
+      process.exit(1);
+    }
+    return false;
+  }
 }
 
 function startMqttBridge() {
@@ -948,8 +1042,6 @@ function startMqttBridge() {
     client.options.reconnectPeriod = delay;
     logger.warn({ attempt: reconnectAttempts, nextDelayMs: delay }, 'MQTT reconnecting');
   });
-
-  let pending: Reading[] = [];
 
   const flush = async () => {
     if (pending.length === 0) return;
@@ -997,7 +1089,6 @@ function startMqttBridge() {
     }
   };
 
-  setInterval(flush, FLUSH_INTERVAL_MS);
   // Issue #601: submit near-zero-balance meters first within the batch.
   flushIntervalHandle = setInterval(flush, FLUSH_INTERVAL_MS);
 
@@ -1024,6 +1115,8 @@ function startMqttBridge() {
 
   client.on("connect", () => {
     reconnectAttempts = 0;
+    bridgeRestartFailures = 0;
+    recordBridgeHeartbeat();
     client.options.reconnectPeriod = 1000;
     // Issue #1171: log the connected message once per connection event.
     logger.info(`IoT bridge connected to ${BROKER}`);
@@ -1153,6 +1246,8 @@ function startMqttBridge() {
         sourceTopic: topic,
       });
 
+      if (!event) return; // Buffered in memory by usageEvents until SQLite is writable.
+
       if (event.on_chain_tx_hash) {
         logger.info("Usage recorded on-chain", {
           meterId,
@@ -1199,7 +1294,8 @@ let lastProcessedLedger = saved ? Number(saved) : 0;
 
 function startContractEventListener() {
   logger.info("Contract event listener started");
-  setInterval(pollContractEvents, EVENT_POLL_INTERVAL_MS);
+  if (contractEventIntervalHandle !== null) clearInterval(contractEventIntervalHandle);
+  contractEventIntervalHandle = setInterval(pollContractEvents, EVENT_POLL_INTERVAL_MS);
 }
 
 async function pollContractEvents() {

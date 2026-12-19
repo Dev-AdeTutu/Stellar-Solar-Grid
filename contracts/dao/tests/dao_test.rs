@@ -4,7 +4,10 @@ use soroban_sdk::{
     testutils::{Address as _, Ledger},
     Address, Env, String,
 };
-use stellar_solar_dao::{GovernanceDaoContract, GovernanceDaoContractClient, ProposalStatus, VotingMode};
+use stellar_solar_dao::{
+    GovernanceDaoContract, GovernanceDaoContractClient, ProposalCategory, ProposalStatus,
+    VotingMode,
+};
 
 #[test]
 fn test_dao_lifecycle_quadratic_voting_timelock_and_treasury() {
@@ -18,7 +21,7 @@ fn test_dao_lifecycle_quadratic_voting_timelock_and_treasury() {
     let voter_b = Address::generate(&env);
     let recipient = Address::generate(&env);
 
-    client.initialize(&founder, &1000, &3600, &1800, &10);
+    client.initialize(&founder, &1000, &3600, &1800, &1800, &1800, &10);
     client.mint_governance_tokens(&voter_b, &100);
     client.deposit_treasury(&founder, &5000);
 
@@ -28,12 +31,16 @@ fn test_dao_lifecycle_quadratic_voting_timelock_and_treasury() {
     let prop_id = client.create_proposal(
         &founder,
         &String::from_str(&env, "Upgrade Feed-In Tariff"),
-        &String::from_str(&env, "Increase solar grid tariff parameter to 150 and fund grant"),
+        &String::from_str(
+            &env,
+            "Increase solar grid tariff parameter to 150 and fund grant",
+        ),
         &symbol_short!("TARIFF"),
         &150,
         &Some(recipient.clone()),
         &1200,
         &VotingMode::Quadratic,
+        &ProposalCategory::Financial,
     );
 
     // Quadratic voting: 100 tokens -> 10 voting weight
@@ -74,7 +81,7 @@ fn setup_tw(env: &Env) -> (GovernanceDaoContractClient<'_>, Address) {
     let contract_id = env.register_contract(None, GovernanceDaoContract);
     let client = GovernanceDaoContractClient::new(env, &contract_id);
     let founder = Address::generate(env);
-    client.initialize(&founder, &1000, &3600, &1800, &10);
+    client.initialize(&founder, &1000, &3600, &1800, &1800, &1800, &10);
     (client, founder)
 }
 
@@ -116,7 +123,8 @@ fn test_lock_grants_boost() {
     client.lock_tokens(&holder, &100, &(4 * YEAR));
     assert_eq!(client.voting_power(&holder), 200);
     // Expired lock no longer boosts (hold bonus is capped at +100%).
-    env.ledger().with_mut(|l| l.timestamp = 1_000 + 4 * YEAR + 1);
+    env.ledger()
+        .with_mut(|l| l.timestamp = 1_000 + 4 * YEAR + 1);
     assert_eq!(client.voting_power(&holder), 200);
 }
 
@@ -149,6 +157,7 @@ fn test_time_weighted_vote_counts_boost() {
         &None,
         &0,
         &VotingMode::TimeWeighted,
+        &ProposalCategory::Routine,
     );
     client.cast_vote(&id, &veteran, &true, &100);
     assert_eq!(client.get_proposal(&id).votes_for, 200);
@@ -169,6 +178,7 @@ fn test_sybil_fresh_tokens_rejected() {
         &None,
         &0,
         &VotingMode::TimeWeighted,
+        &ProposalCategory::Routine,
     );
     env.ledger().with_mut(|l| l.timestamp = 1_010);
     let sybil = Address::generate(&env);
@@ -195,7 +205,9 @@ impl MockTreasuryMultisig {
     pub fn add_treasury_signer(env: Env, signer: Address) {
         let mut signers = Self::signers(env.clone());
         signers.push_back(signer);
-        env.storage().instance().set(&symbol_short!("signers"), &signers);
+        env.storage()
+            .instance()
+            .set(&symbol_short!("signers"), &signers);
     }
 
     pub fn remove_treasury_signer(env: Env, signer: Address) {
@@ -205,7 +217,9 @@ impl MockTreasuryMultisig {
                 kept.push_back(s);
             }
         }
-        env.storage().instance().set(&symbol_short!("signers"), &kept);
+        env.storage()
+            .instance()
+            .set(&symbol_short!("signers"), &kept);
     }
 
     pub fn set_treasury_required_approvals(env: Env, required: u32) {
@@ -276,7 +290,7 @@ fn setup_treasury(env: &Env) -> (GovernanceDaoContractClient<'_>, Address, Addre
     let contract_id = env.register_contract(None, GovernanceDaoContract);
     let client = GovernanceDaoContractClient::new(env, &contract_id);
     let founder = Address::generate(env);
-    client.initialize(&founder, &1000, &3600, &1800, &10);
+    client.initialize(&founder, &1000, &3600, &1800, &1800, &1800, &10);
     client.deposit_treasury(&founder, &1_000_000);
     let recipient = Address::generate(env);
     (client, founder, recipient)
@@ -293,6 +307,11 @@ fn pass_and_queue(
     recipient: Option<Address>,
     amount: i128,
 ) -> u64 {
+    let category = if amount > 0 {
+        ProposalCategory::Financial
+    } else {
+        ProposalCategory::Routine
+    };
     let id = client.create_proposal(
         founder,
         &String::from_str(env, "proposal"),
@@ -302,6 +321,7 @@ fn pass_and_queue(
         &recipient,
         &amount,
         &VotingMode::TokenWeighted,
+        &category,
     );
     client.cast_vote(&id, founder, &true, &100);
     env.ledger().with_mut(|li| li.timestamp += 3601);
@@ -327,7 +347,10 @@ fn test_below_threshold_spend_needs_no_multisig() {
         TREASURY_MULTISIG_THRESHOLD,
     );
     client.execute_proposal(&id);
-    assert_eq!(client.treasury_balance(), 1_000_000 - TREASURY_MULTISIG_THRESHOLD);
+    assert_eq!(
+        client.treasury_balance(),
+        1_000_000 - TREASURY_MULTISIG_THRESHOLD
+    );
 }
 
 #[test]
@@ -396,6 +419,7 @@ fn test_treasury_signers_appointed_and_removed_by_governance_proposal() {
             &Some(signer.clone()),
             &100,
             &VotingMode::TokenWeighted,
+            &ProposalCategory::Routine,
         )
         .is_err());
 
@@ -425,15 +449,7 @@ fn test_treasury_signers_appointed_and_removed_by_governance_proposal() {
     assert_eq!(mock.signers().len(), 1);
     assert_eq!(mock.signers().get(0), Some(signer.clone()));
 
-    let cfg_m = pass_and_queue(
-        &env,
-        &client,
-        &founder,
-        symbol_short!("TS_CFG"),
-        3,
-        None,
-        0,
-    );
+    let cfg_m = pass_and_queue(&env, &client, &founder, symbol_short!("TS_CFG"), 3, None, 0);
     client.execute_proposal(&cfg_m);
     assert_eq!(mock.required(), 3);
 
@@ -448,4 +464,144 @@ fn test_treasury_signers_appointed_and_removed_by_governance_proposal() {
     );
     client.execute_proposal(&del);
     assert_eq!(mock.signers().len(), 0);
+}
+
+// ── Proposal category timelocks (#1318) ────────────────────────────────────
+
+#[test]
+fn test_category_delays_are_measured_from_proposal_creation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, GovernanceDaoContract);
+    let client = GovernanceDaoContractClient::new(&env, &contract_id);
+    let founder = Address::generate(&env);
+    client.initialize(&founder, &1000, &10, &100, &200, &300, &1);
+    let created_at = env.ledger().timestamp();
+
+    assert!(client
+        .try_create_proposal(
+            &founder,
+            &String::from_str(&env, "misclassified payout"),
+            &String::from_str(&env, "payout must use the Financial delay"),
+            &symbol_short!("PAYOUT"),
+            &0,
+            &Some(Address::generate(&env)),
+            &1,
+            &VotingMode::TokenWeighted,
+            &ProposalCategory::Routine,
+        )
+        .is_err());
+
+    let routine = client.create_proposal(
+        &founder,
+        &String::from_str(&env, "routine"),
+        &String::from_str(&env, "routine proposal"),
+        &symbol_short!("ROUTINE"),
+        &1,
+        &None,
+        &0,
+        &VotingMode::TokenWeighted,
+        &ProposalCategory::Routine,
+    );
+    let financial = client.create_proposal(
+        &founder,
+        &String::from_str(&env, "financial"),
+        &String::from_str(&env, "financial proposal"),
+        &symbol_short!("FINANCE"),
+        &1,
+        &None,
+        &0,
+        &VotingMode::TokenWeighted,
+        &ProposalCategory::Financial,
+    );
+    let upgrade = client.create_proposal(
+        &founder,
+        &String::from_str(&env, "upgrade"),
+        &String::from_str(&env, "upgrade proposal"),
+        &symbol_short!("UPGRADE"),
+        &1,
+        &None,
+        &0,
+        &VotingMode::TokenWeighted,
+        &ProposalCategory::Upgrade,
+    );
+    for id in [routine, financial, upgrade] {
+        client.cast_vote(&id, &founder, &true, &100);
+    }
+
+    env.ledger().with_mut(|l| l.timestamp = created_at + 11);
+    for id in [routine, financial, upgrade] {
+        assert_eq!(client.queue_proposal(&id), ProposalStatus::Queued);
+    }
+    assert_eq!(
+        client.get_proposal(&routine).execution_eta,
+        created_at + 100
+    );
+    assert_eq!(
+        client.get_proposal(&financial).execution_eta,
+        created_at + 200
+    );
+    assert_eq!(
+        client.get_proposal(&upgrade).execution_eta,
+        created_at + 300
+    );
+
+    env.ledger().with_mut(|l| l.timestamp = created_at + 99);
+    assert!(client.try_execute_proposal(&routine).is_err());
+    env.ledger().with_mut(|l| l.timestamp = created_at + 100);
+    client.execute_proposal(&routine);
+    assert!(client.try_execute_proposal(&financial).is_err());
+    assert!(client.try_execute_proposal(&upgrade).is_err());
+
+    env.ledger().with_mut(|l| l.timestamp = created_at + 200);
+    client.execute_proposal(&financial);
+    assert!(client.try_execute_proposal(&upgrade).is_err());
+    env.ledger().with_mut(|l| l.timestamp = created_at + 300);
+    client.execute_proposal(&upgrade);
+}
+
+#[test]
+fn test_timelock_changes_require_upgrade_governance_and_the_upgrade_delay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, GovernanceDaoContract);
+    let client = GovernanceDaoContractClient::new(&env, &contract_id);
+    let founder = Address::generate(&env);
+    client.initialize(&founder, &1000, &10, &5, &20, &50, &1);
+    let created_at = env.ledger().timestamp();
+
+    assert!(client
+        .try_create_proposal(
+            &founder,
+            &String::from_str(&env, "invalid timelock"),
+            &String::from_str(&env, "must be an Upgrade proposal"),
+            &symbol_short!("TL_ROUT"),
+            &3,
+            &None,
+            &0,
+            &VotingMode::TokenWeighted,
+            &ProposalCategory::Routine,
+        )
+        .is_err());
+
+    let change = client.create_proposal(
+        &founder,
+        &String::from_str(&env, "change routine delay"),
+        &String::from_str(&env, "governance-approved delay change"),
+        &symbol_short!("TL_ROUT"),
+        &3,
+        &None,
+        &0,
+        &VotingMode::TokenWeighted,
+        &ProposalCategory::Upgrade,
+    );
+    client.cast_vote(&change, &founder, &true, &100);
+    env.ledger().with_mut(|l| l.timestamp = created_at + 11);
+    assert_eq!(client.queue_proposal(&change), ProposalStatus::Queued);
+    assert_eq!(client.get_timelock_delay(&ProposalCategory::Routine), 5);
+    env.ledger().with_mut(|l| l.timestamp = created_at + 49);
+    assert!(client.try_execute_proposal(&change).is_err());
+    env.ledger().with_mut(|l| l.timestamp = created_at + 50);
+    client.execute_proposal(&change);
+    assert_eq!(client.get_timelock_delay(&ProposalCategory::Routine), 3);
 }
