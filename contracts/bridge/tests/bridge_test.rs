@@ -33,15 +33,21 @@ fn test_cross_chain_wrap_unwrap_unified_balance_and_payment() {
         &String::from_str(&env, "0x71C...89A"),
         &300,
     );
+    client.wrap_to_chain(
+        &user,
+        &TargetChain::PolygonZkEvmCardona,
+        &String::from_str(&env, "0x71C...89A"),
+        &75,
+    );
 
-    // Verify unified balance across Stellar (1000) + Ethereum (500) + Polygon (300) = 1800
+    // Keep Polygon PoS and zkEVM Cardona balances separate in the unified total.
     let unified = client.unified_balance(&user, &1000);
-    assert_eq!(unified, 1800);
+    assert_eq!(unified, 1875);
 
     // Unwrap 200 wSOLAR from Ethereum back to Stellar
     let unwrapped = client.unwrap_from_chain(&user, &TargetChain::Ethereum, &101, &200);
     assert_eq!(unwrapped, 200);
-    assert_eq!(client.unified_balance(&user, &1200), 1800);
+    assert_eq!(client.unified_balance(&user, &1200), 1875);
 
     // Execute a cross-chain meter payment from Polygon
     let payment_receipt = client.cross_chain_payment(

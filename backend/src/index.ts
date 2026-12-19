@@ -135,6 +135,8 @@ import { pricingRouter } from "./routes/pricing.js";
 import { carbonCreditsRouter } from "./routes/carbonCredits.js";
 import { p2pTradingRouter } from "./routes/p2pTrading.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
+import { adminHealthReportsRouter } from "./routes/adminHealthReports.js";
+import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";
 import { startPricingScheduler } from "./lib/dynamicPricing.js";
 // Issue #696: Import idempotency cleanup for graceful shutdown
 import { _stopEvictionTimer } from "./middleware/idempotency.js";
@@ -374,6 +376,7 @@ app.use("/api/orderbook", orderBookRouter);
 // #999: P2P energy trading market analytics
 app.use("/api/market/analytics", marketTradeAnalyticsRouter);
 // #880: admin dashboard
+app.use("/api/admin", writeLimiter, adminHealthReportsRouter);
 app.use("/api/admin/dashboard", adminDashboardRouter);
 // #941: grid resilience scoring
 app.use("/api/grid", gridResilienceRouter);
@@ -496,6 +499,7 @@ useServer(
 httpServer.listen(PORT, () => {
   logger.info({ port: PORT, network: process.env.STELLAR_NETWORK ?? "testnet" }, "SolarGrid backend started");
   startUsageEventRetryWorker();
+  startWeeklyHealthDigestScheduler();
   logger.info("SolarGrid backend listening", { port: PORT });
   startLimitWatcher(stellarService);
   startScheduleExecutor(stellarService);

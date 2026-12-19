@@ -34,6 +34,7 @@ import PaymentSchedule from "@/components/PaymentSchedule";
 import EnergyDashboardWidget from "@/components/EnergyDashboardWidget";
 import BatteryDashboard from "@/components/BatteryDashboard";
 import { MeterBalanceSubscription } from "@/components/MeterBalanceSubscription";
+import MeterEventTimeline from "@/components/MeterEventTimeline";
 
 const API = env.NEXT_PUBLIC_BACKEND_URL;
 
@@ -941,6 +942,8 @@ function MeterCard({
 
       {/* Personalised Recommendations */}
       <Recommendations meterId={meterId} ownerAddress={meter.owner} />
+
+      <MeterEventTimeline meterId={meterId} />
 
       {/* Usage History Chart */}
       <div className="pt-4 border-t border-white/10">
