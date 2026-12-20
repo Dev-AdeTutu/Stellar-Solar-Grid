@@ -46,7 +46,7 @@ pub use scheduling::{CircuitOverride, Schedule};
 pub use staking::{StakeInfo, StakingConfig, StakingPool, UnstakeRequest};
 pub use loyalty::{LoyaltyAccount, LoyaltyTier};
 pub use load_shedding::{CircuitLoad, CircuitPriority};
-pub use p2p_trading::EnergyListing;
+pub use p2p_trading::{EnergyListing, EnergyTrade, SellerReputation};
 pub use demand_response::{
     DrEvent, DrEventStatus, DrLoadPreference, DrParticipation, DrPerformance, DrProgram,
     DrProgramConfig, MAX_DR_CURTAILMENT_BPS, MAX_DR_EVENT_PAGE, MAX_DR_EVENTS,
@@ -200,6 +200,24 @@ pub enum ContractError {
     InvalidCarbonGeneration = 87,
     /// A carbon verification/certification reference is required (#1043).
     CarbonVerificationRefMissing = 88,
+    /// P2P energy listing parameters are invalid (#978).
+    InvalidEnergyListing = 89,
+    /// P2P energy listing does not exist (#978).
+    EnergyListingNotFound = 90,
+    /// P2P energy listing is no longer active (#978).
+    EnergyListingInactive = 91,
+    /// Requested kWh exceeds what the listing has available (#978).
+    InsufficientEnergyAvailable = 92,
+    /// Arithmetic overflow while computing a trade total (#978).
+    ArithmeticOverflow = 93,
+    /// The trade does not exist (#1408).
+    TradeNotFound = 94,
+    /// Only the buyer of the completed trade may rate the seller (#1408).
+    NotTradeBuyer = 95,
+    /// This trade has already been rated (#1408).
+    AlreadyRated = 96,
+    /// Rating score must be between 1 and 5 (#1408).
+    InvalidRating = 97,
 }
 
 pub mod algo_market;

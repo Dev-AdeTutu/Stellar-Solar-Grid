@@ -1378,6 +1378,14 @@ export default function UserDashboardPage() {
               Download CSV
             </button>
           )}
+          {address && meterIds.length > 0 && (
+            <Link
+              href={`/meters/${encodeURIComponent(meterIds[0])}/history`}
+              className="self-start sm:self-auto rounded-lg border border-white/10 px-4 py-2 text-sm text-gray-300 hover:border-solar-yellow hover:text-solar-yellow transition"
+            >
+              View Payment History
+            </Link>
+          )}
         </div>
 
         {/* Grouping / tagging controls (Issue #732) */}

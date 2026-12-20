@@ -1,3 +1,4 @@
+import { recordPaymentEvent } from "../lib/paymentHistory.js";
 import { Router } from "express";
 import { publishRealtime } from "../lib/realtime.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
@@ -914,6 +915,7 @@ function parsePaymentEvent(
   // Issue #766: memo is an Option<String> on the contract side — absent
   // (void) decodes as undefined/null here, present as a plain string.
   let memo: string | undefined;
+  let amountStroops = "0";
 
   if (dataXdr) {
     try {
@@ -927,6 +929,7 @@ function parsePaymentEvent(
             ? payerNative
             : payerNative?.toString() ?? null;
         amountXlm = Number(native[2]) / 10_000_000;
+        amountStroops = String(native[2]);
         plan = decodePaymentPlan(native[3]);
         if (native.length >= 5 && typeof native[4] === "string") {
           memo = native[4];
@@ -937,13 +940,21 @@ function parsePaymentEvent(
     }
   }
 
-  if (!payer || payer !== filterAddress) return null;
-
   const date = event.ledgerClosedAt
     ? new Date(event.ledgerClosedAt).toISOString()
     : new Date().toISOString();
 
   const txHash = event.txHash ?? event.id ?? "";
+  // #1411 — index payment:received events for the per-meter history endpoint
+  if (payer && txHash) {
+    try {
+      recordPaymentEvent({ meter_id: meterId, amount_stroops: amountStroops, plan, tx_hash: txHash, paid_at: date });
+    } catch {
+      // indexing is best-effort
+    }
+  }
+  if (!payer || payer !== filterAddress) return null;
+
   const record: PaymentRecord = {
     txHash,
     date,

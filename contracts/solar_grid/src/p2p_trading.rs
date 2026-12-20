@@ -4,7 +4,7 @@
 //! and consumers to buy directly from peers with automatic order matching and settlement.
 
 use crate::{ContractError, SolarGridContract, SolarGridContractArgs, SolarGridContractClient, EVT_NS};
-use soroban_sdk::{contractimpl, contracttype, token, Address, Env, Symbol, Vec};
+use soroban_sdk::{contractimpl, contracttype, token, Address, Env, String, Symbol, Vec};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -17,12 +17,42 @@ pub struct EnergyListing {
     pub created_at: u64,
 }
 
+/// A completed peer trade, recorded so the buyer can rate the seller (#1408).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnergyTrade {
+    pub trade_id: u64,
+    pub listing_id: u64,
+    pub seller: Address,
+    pub buyer: Address,
+    pub kwh: u64,
+    pub total_price: i128,
+    pub rated: bool,
+    pub completed_at: u64,
+}
+
+/// Seller reputation: `score_x10` is the recency-weighted average of the
+/// last 20 ratings scaled by 10 (one decimal place, e.g. 43 = 4.3).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SellerReputation {
+    pub score_x10: u32,
+    pub review_count: u32,
+}
+
+/// Number of most recent ratings used for reputation.
+const REPUTATION_WINDOW: u32 = 20;
+
 #[contracttype]
 #[derive(Clone)]
 pub enum P2PKey {
     ListingCount,
     Listing(u64),
     ActiveListingIds,
+    TradeCount,
+    Trade(u64),
+    SellerRatings(Address),
+    SellerReviewCount(Address),
 }
 
 #[contractimpl]
@@ -144,9 +174,30 @@ impl SolarGridContract {
                 .set(&P2PKey::ActiveListingIds, &new_active_ids);
         }
 
+        let trade_id: u64 = env
+            .storage()
+            .persistent()
+            .get(&P2PKey::TradeCount)
+            .unwrap_or(0u64)
+            + 1;
+        env.storage().persistent().set(&P2PKey::TradeCount, &trade_id);
+        env.storage().persistent().set(
+            &P2PKey::Trade(trade_id),
+            &EnergyTrade {
+                trade_id,
+                listing_id,
+                seller: listing.seller.clone(),
+                buyer: buyer.clone(),
+                kwh: kwh_to_buy,
+                total_price,
+                rated: false,
+                completed_at: env.ledger().timestamp(),
+            },
+        );
+
         env.events().publish(
             (EVT_NS, Symbol::new(env, "energy_traded"), listing_id),
-            (listing.seller.clone(), buyer.clone(), kwh_to_buy, total_price),
+            (listing.seller.clone(), buyer.clone(), kwh_to_buy, total_price, trade_id),
         );
 
         Ok(total_price)
@@ -288,5 +339,100 @@ impl SolarGridContract {
             }
         }
         results
+    }
+
+    /// Rate the seller of a completed trade (1-5). Only the trade's buyer may
+    /// rate, once per trade. Emits `rating_submitted` (#1408).
+    pub fn rate_seller(
+        env: Env,
+        buyer: Address,
+        trade_id: u64,
+        score: u32,
+        comment: String,
+    ) -> Result<SellerReputation, ContractError> {
+        Self::require_not_paused(&env)?;
+        buyer.require_auth();
+
+        if !(1..=5).contains(&score) {
+            return Err(ContractError::InvalidRating);
+        }
+
+        let mut trade: EnergyTrade = env
+            .storage()
+            .persistent()
+            .get(&P2PKey::Trade(trade_id))
+            .ok_or(ContractError::TradeNotFound)?;
+        if trade.buyer != buyer {
+            return Err(ContractError::NotTradeBuyer);
+        }
+        if trade.rated {
+            return Err(ContractError::AlreadyRated);
+        }
+        trade.rated = true;
+        env.storage().persistent().set(&P2PKey::Trade(trade_id), &trade);
+
+        let seller = trade.seller.clone();
+        let ratings: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&P2PKey::SellerRatings(seller.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut recent = Vec::new(&env);
+        let skip = if ratings.len() >= REPUTATION_WINDOW { ratings.len() - REPUTATION_WINDOW + 1 } else { 0 };
+        for i in skip..ratings.len() {
+            recent.push_back(ratings.get(i).unwrap());
+        }
+        recent.push_back(score);
+        env.storage()
+            .persistent()
+            .set(&P2PKey::SellerRatings(seller.clone()), &recent);
+
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&P2PKey::SellerReviewCount(seller.clone()))
+            .unwrap_or(0u32)
+            + 1;
+        env.storage()
+            .persistent()
+            .set(&P2PKey::SellerReviewCount(seller.clone()), &count);
+
+        env.events().publish(
+            (EVT_NS, Symbol::new(&env, "rating_submitted"), trade_id),
+            (buyer, seller.clone(), score, comment),
+        );
+
+        Ok(Self::get_seller_reputation(env, seller))
+    }
+
+    /// Recency-weighted average of the seller's last 20 ratings (newest has
+    /// the highest weight), scaled by 10 and rounded to one decimal place.
+    pub fn get_seller_reputation(env: Env, seller: Address) -> SellerReputation {
+        let ratings: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&P2PKey::SellerRatings(seller.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let review_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&P2PKey::SellerReviewCount(seller))
+            .unwrap_or(0u32);
+        let mut weighted: u64 = 0;
+        let mut weights: u64 = 0;
+        for i in 0..ratings.len() {
+            let w = (i + 1) as u64;
+            weighted += ratings.get(i).unwrap() as u64 * w;
+            weights += w;
+        }
+        let score_x10 = if weights == 0 { 0 } else { ((weighted * 10 + weights / 2) / weights) as u32 };
+        SellerReputation { score_x10, review_count }
+    }
+
+    pub fn get_energy_trade(env: Env, trade_id: u64) -> Result<EnergyTrade, ContractError> {
+        env.storage()
+            .persistent()
+            .get(&P2PKey::Trade(trade_id))
+            .ok_or(ContractError::TradeNotFound)
     }
 }

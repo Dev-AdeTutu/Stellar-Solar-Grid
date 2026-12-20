@@ -505,7 +505,161 @@ function TransactionAuditLog() {
 
 // ── Main admin page ──────────────────────────────────────────────────────────
 
-type AdminTab = "overview" | "users" | "transactions" | "system" | "caps";
+type AdminTab = "overview" | "users" | "transactions" | "system" | "caps" | "alerts";
+
+// ── Alerts with bulk resolve (#1409) ─────────────────────────────────────────
+
+type AdminAlert = {
+  id: string;
+  meter_id: string | null;
+  type: string;
+  severity: string;
+  message: string;
+  created_at: string;
+};
+
+const MAX_REASON = 500;
+
+function AlertsPanel() {
+  const [alerts, setAlerts] = useState<AdminAlert[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [modalOpen, setModalOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch(`${API}/api/admin/alerts`, { headers: authHeaders() });
+      if (res.ok) setAlerts((await res.json()).alerts ?? []);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const allSelected = alerts.length > 0 && selected.size === alerts.length;
+
+  function toggle(id: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function resolveSelected() {
+    const trimmed = reason.trim();
+    if (!trimmed) return setError("Resolution reason is required");
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await fetch(`${API}/api/admin/alerts/bulk-resolve`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ alert_ids: [...selected], reason: trimmed }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Failed to resolve alerts");
+      const resolved = new Set<string>(data.resolved ?? []);
+      setAlerts((prev) => prev.filter((a) => !resolved.has(a.id)));
+      setSelected(new Set());
+      setReason("");
+      setModalOpen(false);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <section className="rounded-xl border border-white/10 bg-white/5 p-5">
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="font-semibold">Active Alerts ({alerts.length})</h2>
+        <button
+          onClick={() => { setError(null); setModalOpen(true); }}
+          disabled={selected.size === 0}
+          className="rounded-lg bg-solar-yellow text-solar-dark text-sm font-medium px-4 py-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          Resolve Selected ({selected.size})
+        </button>
+      </div>
+      {alerts.length === 0 ? (
+        <p className="text-sm text-gray-400">No active alerts.</p>
+      ) : (
+        <table className="w-full text-sm">
+          <thead className="text-xs uppercase text-gray-400">
+            <tr>
+              <th className="px-2 py-2 text-left">
+                <input
+                  type="checkbox"
+                  aria-label="Select all alerts"
+                  checked={allSelected}
+                  onChange={() => setSelected(allSelected ? new Set() : new Set(alerts.map((a) => a.id)))}
+                />
+              </th>
+              <th className="px-2 py-2 text-left">Severity</th>
+              <th className="px-2 py-2 text-left">Type</th>
+              <th className="px-2 py-2 text-left">Meter</th>
+              <th className="px-2 py-2 text-left">Message</th>
+              <th className="px-2 py-2 text-left">Created</th>
+            </tr>
+          </thead>
+          <tbody>
+            {alerts.map((a) => (
+              <tr key={a.id} className="border-t border-white/5">
+                <td className="px-2 py-2">
+                  <input type="checkbox" aria-label={`Select alert ${a.id}`} checked={selected.has(a.id)} onChange={() => toggle(a.id)} />
+                </td>
+                <td className="px-2 py-2 capitalize">{a.severity}</td>
+                <td className="px-2 py-2">{a.type}</td>
+                <td className="px-2 py-2 font-mono text-xs">{a.meter_id ?? "—"}</td>
+                <td className="px-2 py-2">{a.message}</td>
+                <td className="px-2 py-2 text-xs text-gray-400">{new Date(a.created_at).toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      {modalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60" role="dialog" aria-modal="true">
+          <div className="w-full max-w-md rounded-xl border border-white/10 bg-solar-dark p-5">
+            <h3 className="font-semibold mb-3">Resolve {selected.size} alert{selected.size === 1 ? "" : "s"}</h3>
+            <label className="block text-sm mb-1" htmlFor="resolution-reason">Resolution reason</label>
+            <textarea
+              id="resolution-reason"
+              value={reason}
+              maxLength={MAX_REASON}
+              onChange={(e) => setReason(e.target.value)}
+              rows={4}
+              className="w-full rounded-lg bg-white/5 border border-white/10 p-2 text-sm"
+            />
+            <div className="text-xs text-gray-400 text-right">{reason.length}/{MAX_REASON}</div>
+            {error && <p className="text-xs text-red-400 mt-1">{error}</p>}
+            <div className="flex justify-end gap-2 mt-4">
+              <button onClick={() => setModalOpen(false)} className="text-sm px-3 py-1.5 border border-white/10 rounded-lg">
+                Cancel
+              </button>
+              <button
+                onClick={resolveSelected}
+                disabled={submitting || !reason.trim()}
+                className="text-sm px-3 py-1.5 rounded-lg bg-solar-yellow text-solar-dark font-medium disabled:opacity-40"
+              >
+                {submitting ? "Resolving…" : "Resolve"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
 
 export default function AdminPage() {
   const router = useRouter();
@@ -533,6 +687,7 @@ export default function AdminPage() {
     { key: "transactions", label: "Transactions" },
     { key: "system", label: "System Health" },
     { key: "caps", label: "Usage Caps" },
+    { key: "alerts", label: "Alerts" },
   ];
 
   return (
@@ -576,6 +731,7 @@ export default function AdminPage() {
           {activeTab === "transactions" && <TransactionAuditLog />}
           {activeTab === "system" && <SystemHealthPanel />}
           {activeTab === "caps" && <DailyCapForm />}
+          {activeTab === "alerts" && <AlertsPanel />}
         </div>
       </main>
     </>

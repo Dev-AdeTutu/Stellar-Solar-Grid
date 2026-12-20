@@ -12,6 +12,8 @@
  *   GET  /api/p2p/matches/:id                   — get a match
  *   POST /api/p2p/matches/:id/settle            — settle a match
  *   POST /api/p2p/matches/:id/dispute           — raise a dispute
+ *   POST /api/p2p/matches/:id/rate              — buyer rates seller (#1408)
+ *   GET  /api/p2p/sellers/:userId/reputation    — seller rating + reviews (#1408)
  *   GET  /api/p2p/island/trades                 — list island-restricted trades
  *   POST /api/p2p/island/trades                 — create an island-restricted trade
  */
@@ -33,8 +35,42 @@ import {
   createIslandTrade,
   getIslandTrades,
 } from "../lib/p2pTrading.js";
+import { getSellerReputation, getSellerReviews, rateSeller, RatingError } from "../lib/sellerReputation.js";
 
 export const p2pTradingRouter = Router();
+
+p2pTradingRouter.post(
+  "/matches/:id/rate",
+  asyncHandler(async (req: Request, res: Response) => {
+    const match = getMatch(req.params.id);
+    if (!match) return res.status(404).json({ error: "Trade not found", code: "TradeNotFound" });
+    const sell = getOffer(match.sellOfferId);
+    const buy = getOffer(match.buyOfferId);
+    const { buyer, score, comment } = req.body ?? {};
+    try {
+      const reputation = rateSeller({
+        tradeId: match.id,
+        buyer: String(buyer ?? ""),
+        seller: sell?.userId ?? "",
+        tradeBuyer: buy?.userId ?? "",
+        tradeCompleted: match.status === "settled",
+        score: Number(score),
+        comment: typeof comment === "string" ? comment : "",
+      });
+      res.status(201).json({ trade_id: match.id, reputation });
+    } catch (err) {
+      if (err instanceof RatingError) {
+        const status = err.code === "AlreadyRated" ? 409 : err.code === "NotTradeBuyer" ? 403 : 422;
+        return res.status(status).json({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
+  }),
+);
+
+p2pTradingRouter.get("/sellers/:userId/reputation", (req: Request, res: Response) => {
+  res.json({ ...getSellerReputation(req.params.userId), reviews: getSellerReviews(req.params.userId) });
+});
 
 p2pTradingRouter.get(
   "/stats",
@@ -50,7 +86,18 @@ p2pTradingRouter.get(
     if (dir && dir !== "sell" && dir !== "buy") {
       return res.status(400).json({ error: "direction must be sell or buy" });
     }
-    res.json({ offers: getOpenOffers(dir) });
+    // #1408 — attach seller reputation; filter by ?min_rating, sort by ?sort=rating
+    const minRating = req.query.min_rating !== undefined ? Number(req.query.min_rating) : 0;
+    if (!Number.isFinite(minRating) || minRating < 0 || minRating > 5) {
+      return res.status(400).json({ error: "min_rating must be between 0 and 5" });
+    }
+    let offers = getOpenOffers(dir)
+      .map((o) => ({ ...o, sellerReputation: getSellerReputation(o.userId) }))
+      .filter((o) => minRating === 0 || o.sellerReputation.rating >= minRating);
+    if (req.query.sort === "rating") {
+      offers = offers.sort((a, b) => b.sellerReputation.rating - a.sellerReputation.rating);
+    }
+    res.json({ offers });
   }),
 );
 

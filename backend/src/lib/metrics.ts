@@ -175,3 +175,10 @@ export function updateSqlitePoolMetrics(
 }
 
 export { register };
+
+/** #1410 — 429 violations per client; IP is SHA-256 hashed for privacy. */
+export const rateLimitViolations = new Counter({
+  name: "solargrid_rate_limit_violations_total",
+  help: "Total rate limit violations (429) by hashed client IP",
+  labelNames: ["ip_hash"] as const,
+});

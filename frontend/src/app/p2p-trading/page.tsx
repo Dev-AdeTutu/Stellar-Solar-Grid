@@ -22,7 +22,21 @@ type TradeOffer = {
   createdAt: string;
   expiresAt: string;
   location: string | null;
+  sellerReputation?: { rating: number; reviewCount: number };
 };
+
+function StarRating({ rating, reviewCount }: { rating: number; reviewCount: number }) {
+  const full = Math.round(rating);
+  return (
+    <div className="flex items-center gap-1 text-xs mt-1" aria-label={`Seller rating ${rating} of 5`}>
+      <span className="text-yellow-400">{"★".repeat(full)}</span>
+      <span className="opacity-30">{"★".repeat(5 - full)}</span>
+      <span className="opacity-60">
+        {reviewCount > 0 ? `${rating.toFixed(1)} (${reviewCount} review${reviewCount === 1 ? "" : "s"})` : "New seller"}
+      </span>
+    </div>
+  );
+}
 
 type TradeMatch = {
   id: string;
@@ -80,12 +94,20 @@ export default function P2PTradingPage() {
   const [pricePerKwh, setPricePerKwh] = useState("");
   const [location, setLocation] = useState("");
   const [busy, setBusy] = useState(false);
+  const [minRating, setMinRating] = useState(0);
+  const [sortByRating, setSortByRating] = useState(false);
+  const [rated, setRated] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
     try {
       const [s, o] = await Promise.all([
         fetch(`${API}/api/p2p/stats`).then((r) => (r.ok ? r.json() : Promise.reject())),
-        fetch(`${API}/api/p2p/offers`).then((r) => (r.ok ? r.json() : { offers: [] })),
+        fetch(
+          `${API}/api/p2p/offers?${new URLSearchParams({
+            ...(minRating > 0 ? { min_rating: String(minRating) } : {}),
+            ...(sortByRating ? { sort: "rating" } : {}),
+          })}`,
+        ).then((r) => (r.ok ? r.json() : { offers: [] })),
       ]);
       setStats(s);
       setOpenOffers(o.offers ?? []);
@@ -105,7 +127,7 @@ export default function P2PTradingPage() {
     } catch {
       // non-fatal
     }
-  }, [address]);
+  }, [address, minRating, sortByRating]);
 
   useEffect(() => {
     load();
@@ -162,6 +184,26 @@ export default function P2PTradingPage() {
       await load();
     } catch (e) {
       showToast({ title: "Cancel failed", description: (e as Error).message, variant: "error" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRate(matchId: string, score: number) {
+    if (!address) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/p2p/matches/${encodeURIComponent(matchId)}/rate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ buyer: address, score }),
+      });
+      const data = await res.json();
+      if (!res.ok && data.code !== "AlreadyRated") throw new Error(data.error ?? "Failed to rate");
+      setRated((r) => ({ ...r, [matchId]: true }));
+      showToast({ title: res.ok ? "Thanks for rating the seller" : "Already rated" });
+    } catch (e) {
+      showToast({ title: "Rating failed", description: (e as Error).message, variant: "error" });
     } finally {
       setBusy(false);
     }
@@ -274,6 +316,26 @@ export default function P2PTradingPage() {
         </div>
 
         {tab === "market" && (
+          <div className="flex flex-wrap items-center gap-4 mb-4 text-sm">
+            <label className="flex items-center gap-2">
+              Min seller rating
+              <select
+                value={minRating}
+                onChange={(e) => setMinRating(Number(e.target.value))}
+                className="rounded bg-white/10 px-2 py-1"
+              >
+                {[0, 1, 2, 3, 4, 4.5].map((v) => (
+                  <option key={v} value={v}>{v === 0 ? "Any" : `${v}+ ★`}</option>
+                ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={sortByRating} onChange={(e) => setSortByRating(e.target.checked)} />
+              Sort by rating
+            </label>
+          </div>
+        )}
+        {tab === "market" && (
           <div className="grid sm:grid-cols-2 gap-4">
             {openOffers.length === 0 && <p className="opacity-60 col-span-2">No open offers yet.</p>}
             {openOffers.map((o) => (
@@ -291,6 +353,10 @@ export default function P2PTradingPage() {
                 </div>
                 <div className="text-2xl font-semibold tabular-nums">{o.energyKwh} kWh</div>
                 <div className="text-sm opacity-70">{o.pricePerKwh.toFixed(4)} XLM/kWh</div>
+                <StarRating
+                  rating={o.sellerReputation?.rating ?? 0}
+                  reviewCount={o.sellerReputation?.reviewCount ?? 0}
+                />
                 {o.location && <div className="text-xs opacity-50 mt-1">{o.location}</div>}
                 <div className="text-xs opacity-40 mt-1">
                   Expires {new Date(o.expiresAt).toLocaleDateString()}
@@ -376,6 +442,22 @@ export default function P2PTradingPage() {
                   >
                     Settle Trade
                   </button>
+                )}
+                {m.status === "settled" && !rated[m.id] && !myOffers.some((o) => o.id === m.sellOfferId) && (
+                  <div className="mt-3 flex items-center gap-1 text-sm">
+                    <span className="opacity-60 mr-1">Rate seller:</span>
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={n}
+                        onClick={() => handleRate(m.id, n)}
+                        disabled={busy}
+                        className="text-yellow-400 hover:scale-110 disabled:opacity-40"
+                        aria-label={`Rate ${n} star${n === 1 ? "" : "s"}`}
+                      >
+                        ★
+                      </button>
+                    ))}
+                  </div>
                 )}
                 {m.disputeReason && (
                   <p className="text-xs text-red-400 mt-2">Dispute: {m.disputeReason}</p>

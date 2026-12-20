@@ -8,6 +8,12 @@ import {
 } from "../config/rateLimits.js";
 import { applyStandardRateLimitHeaders } from "./rateLimitHeaders.js";
 import { logger } from "../lib/logger.js";
+import {
+  MemoryPenaltyStore,
+  RedisPenaltyStore,
+  recordViolationMetric,
+  type PenaltyStore,
+} from "./rateLimitPenalty.js";
 
 export type RateLimitCounter = { count: number; resetAt: number };
 
@@ -73,11 +79,21 @@ export type GlobalRateLimitOptions = {
   ipLimit?: number;
   windowMs?: number;
   userLimits?: Record<RateLimitTier, number>;
+  penaltyStore?: PenaltyStore;
 };
 
 const fallbackStore = new MemoryRateLimitStore();
 let redisClient: Redis | undefined;
 let redisStore: RedisRateLimitStore | undefined;
+const fallbackPenaltyStore = new MemoryPenaltyStore();
+let redisPenaltyStore: RedisPenaltyStore | undefined;
+
+function defaultPenaltyStore(): PenaltyStore {
+  if (!process.env.REDIS_URL) return fallbackPenaltyStore;
+  defaultStore();
+  if (!redisPenaltyStore && redisClient) redisPenaltyStore = new RedisPenaltyStore(redisClient);
+  return redisPenaltyStore ?? fallbackPenaltyStore;
+}
 
 function defaultStore(): RateLimitStore {
   const url = process.env.REDIS_URL;
@@ -133,10 +149,33 @@ export function createGlobalRateLimiter(options: GlobalRateLimitOptions = {}): R
     admin: Number(process.env.RATE_LIMIT_USER_ADMIN_MAX ?? 1_000),
   };
   const resolveIdentity = options.resolveIdentity ?? identityFromApiKey;
+  const penaltyStore = options.penaltyStore ?? defaultPenaltyStore();
+  const baseWindowS = Math.ceil(windowMs / 1000);
+
+  const penalise = async (ip: string, now: number) => {
+    recordViolationMetric(ip);
+    try {
+      return await penaltyStore.recordViolation(ip, baseWindowS, now);
+    } catch {
+      return fallbackPenaltyStore.recordViolation(ip, baseWindowS, now);
+    }
+  };
 
   return async (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
     const ip = req.ip || req.socket.remoteAddress || "unknown";
+
+    // #1410 — clients still inside a penalty lockout are rejected outright.
+    let lockedUntil = 0;
+    try {
+      lockedUntil = await penaltyStore.lockedUntil(ip, now);
+    } catch {
+      lockedUntil = await fallbackPenaltyStore.lockedUntil(ip, now);
+    }
+    if (lockedUntil > now) {
+      return reject(res, ipLimit, { count: ipLimit + 1, resetAt: lockedUntil }, windowMs);
+    }
+
     let ipCounter: RateLimitCounter;
     try {
       ipCounter = await store.consume(`rl:ip:${ip}`, windowMs, now);
@@ -155,7 +194,8 @@ export function createGlobalRateLimiter(options: GlobalRateLimitOptions = {}): R
       windowMs,
     });
     if (ipCounter.count > ipLimit) {
-      return reject(res, ipLimit, ipCounter, windowMs);
+      const penalty = await penalise(ip, now);
+      return reject(res, ipLimit, { count: ipCounter.count, resetAt: penalty.lockedUntil }, windowMs);
     }
 
     const identity = resolveIdentity(req);
