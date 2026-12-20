@@ -45,6 +45,7 @@ import { collaboratorRouter } from "./routes/collaborators.js";
 import { allowlistRouter } from "./routes/allowlist.js";
 import { adminLoginRouter } from "./routes/adminLogin.js";
 import { adminKeysRouter } from "./routes/adminKeys.js";
+import { creditTierWebhookRouter } from "./routes/creditTierWebhooks.js";
 import { metricsRouter } from "./routes/metrics.js";
 import { providerRouter } from "./routes/provider.js";
 import { smsConfigRouter } from "./routes/smsConfig.js";
@@ -266,6 +267,8 @@ app.use("/api/admin", adminAuditRouter);
 // #1327: quantum-migration status for existing meters
 app.use("/api/admin", quantumMigrationRouter(stellarService));
 app.use("/api/admin", writeLimiter, adminKeysRouter);
+// #1387: credit-tier change webhook registrations (admin only)
+app.use("/api/admin/credit-webhooks", writeLimiter, creditTierWebhookRouter);
 app.use("/api/meters/map", meterMapRouter);
 app.use("/api/keys", writeLimiter, apiKeysRouter);
 app.use("/api/meters", meterHealthRouter);

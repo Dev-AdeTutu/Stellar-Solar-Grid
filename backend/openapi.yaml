@@ -2286,6 +2286,85 @@ paths:
 
   # ── Admin: Dead-letter ────────────────────────────────────────────────────────
 
+  /api/admin/credit-webhooks:
+    post:
+      summary: Register a credit-tier change webhook for a partner (admin only)
+      description: |
+        Returns the webhook id and a signing secret. The secret is shown only in
+        this response. Deliveries carry `X-SolarGrid-Signature: sha256=<hex>`,
+        an HMAC-SHA256 over the raw JSON body using that secret.
+      operationId: createCreditTierWebhook
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [partner_name, url]
+              properties:
+                partner_name: { type: string, maxLength: 100 }
+                url: { type: string, format: uri, description: http or https }
+      responses:
+        "201":
+          description: Registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: integer }
+                  partner_name: { type: string }
+                  url: { type: string }
+                  active: { type: integer }
+                  created_at: { type: string, format: date-time }
+                  secret: { type: string, description: Shown once }
+        "400": { description: Invalid body }
+        "401": { description: Unauthorized }
+    get:
+      summary: List credit-tier change webhook registrations (admin only)
+      description: Secrets are never returned.
+      operationId: listCreditTierWebhooks
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      responses:
+        "200":
+          description: Registrations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  webhooks:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        partner_name: { type: string }
+                        url: { type: string }
+                        active: { type: integer }
+                        created_at: { type: string, format: date-time }
+        "401": { description: Unauthorized }
+  /api/admin/credit-webhooks/{id}:
+    delete:
+      summary: Deregister a credit-tier change webhook (admin only)
+      operationId: deleteCreditTierWebhook
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "204": { description: Deregistered }
+        "401": { description: Unauthorized }
+        "404": { description: Not found }
   /api/admin/dead-letters:
     get:
       summary: List dead-lettered usage events (admin only)
