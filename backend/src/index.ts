@@ -143,7 +143,7 @@ import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";
 import { startPricingScheduler } from "./lib/dynamicPricing.js";
 // Issue #696: Import idempotency cleanup for graceful shutdown
 import { _stopEvictionTimer } from "./middleware/idempotency.js";
-import { buildHealthResponse } from "./lib/health.js";
+import { createHealthRouter } from "./routes/health.js";
 import { isCorsOriginAllowed, parseCorsOrigins } from "./config/cors.js";
 import { startTheftMonitor } from "./lib/theftDetection.js";
 import { workOrdersRouter } from "./routes/workOrders.js";
@@ -479,9 +479,9 @@ app.get('/api/meters/:meterId/firmware', (req: Request, res: Response) => {
   });
 });
 
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok' });
-});
+const healthRouter = createHealthRouter();
+app.use('/health', healthRouter);
+app.use('/api/health', healthRouter);
 
 const httpServer = createServer(app);
 startDataLakeWorker(initUsageEventStore());

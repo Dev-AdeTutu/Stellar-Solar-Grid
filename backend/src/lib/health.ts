@@ -4,8 +4,16 @@ export interface DependencyCheck {
   status: DependencyStatus;
   latency_ms?: number;
   connected?: boolean;
+  responsive?: boolean;
   size_mb?: number;
   last_call?: string;
+  last_pong_at?: string | null;
+  consecutive_probe_timeouts?: number;
+  reconnect_attempts?: number;
+  buffered_payloads?: number;
+  buffer_max?: number;
+  dropped_payloads?: number;
+  replayed_payloads?: number;
   error?: string;
 }
 
