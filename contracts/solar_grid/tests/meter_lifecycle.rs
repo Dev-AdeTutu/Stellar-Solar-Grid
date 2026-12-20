@@ -122,7 +122,7 @@ fn topping_up_clears_grace_period() {
 
     fx.mint(&owner, 50);
     fx.client
-        .make_payment(&meter, &owner, &50, &PaymentPlan::UsageBased, &None);
+        .make_payment(&meter, &owner, &50, &PaymentPlan::UsageBased, &None, &0u64);
     let status = fx.client.check_access_status(&meter);
     assert!(status.has_access);
     assert!(!status.in_grace_period);

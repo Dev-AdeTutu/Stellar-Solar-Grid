@@ -16,15 +16,22 @@ Setting a key to `null` removes it.
 
 ## Conflict resolution
 
-When a reported value differs from a desired value for the same key, `?strategy=` decides:
+When a reported value differs from a desired value for the same key, the
+deployment-wide `SHADOW_CONFLICT_STRATEGY` env var (#1376) decides:
 
 | Strategy | Behaviour |
 |---|---|
-| `desired_wins` (default) | Keep desired; device must converge. |
-| `reported_wins` | Adopt device value into desired (manual override at meter). |
-| `latest_wins` | Most recently written side wins (per-key timestamps). |
+| `last-write-wins` (default) | Most recently written side wins (per-key timestamps; ties keep desired). |
+| `merge-additive` | Numbers sum, booleans OR, strings (and other types) prefer reported. |
+| `report-wins` | The physical meter's reported state always wins. |
 
-Each resolution is logged as a `conflict` history entry.
+`?strategy=` on `PATCH /:meterId/reported` overrides it for one request and also
+accepts the legacy values `desired_wins`, `reported_wins` and `latest_wins`.
+`GET /:meterId` returns the active strategy as `conflictStrategy`.
+
+Each resolution is logged as a `conflict` history entry and the discarded delta
+(the losing side's value, or both inputs for `merge-additive`) is written to
+`meter_events` as a `shadow_conflict` event.
 
 ## History
 

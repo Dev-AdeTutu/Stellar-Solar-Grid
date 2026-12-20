@@ -70,7 +70,7 @@ impl Fixture {
     ) -> (String, Address) {
         let (id, owner) = self.register(meter_id);
         self.mint(&owner, amount);
-        self.client.make_payment(&id, &owner, &amount, &plan, &None);
+        self.client.make_payment(&id, &owner, &amount, &plan, &None, &0u64);
         (id, owner)
     }
 

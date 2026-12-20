@@ -30,6 +30,8 @@ import { processTamperEvent } from "../lib/tamperDetection.js";
 import { sendLowBalanceNotification } from "../lib/pushNotifications.js";
 import { emailLowBalance } from "../lib/billing.js";
 import { UsageUpdateSchema } from "../lib/validation.js";
+import { MqttPayloadRejectedError, recordDlqEntry } from "../lib/mqttDlq.js";
+import { noteRecoverySignal } from "./recoveryVerification.js";
 import { checkMeterMessage, meterIdFromInboundTopic, rateLimitPerMeter } from "../lib/mqttRateLimit.js";
 import {
   adminInvoke,
@@ -750,11 +752,30 @@ async function processSourceUsage(topic: string, raw: unknown): Promise<boolean>
   return true;
 }
 
-export async function processMqttMessage(topic: string, payload: Buffer): Promise<void> {
+/** #1375: human-readable description of a schema validation failure for the DLQ. */
+function describeSchemaErrors(fieldErrors: Record<string, string[] | undefined>, formErrors: string[] = []): string {
+  const parts = Object.entries(fieldErrors)
+    .filter(([, errs]) => errs && errs.length)
+    .map(([field, errs]) => `${field}: ${errs!.join("; ")}`);
+  return `Schema validation failed: ${[...formErrors, ...parts].join(" | ") || "invalid payload"}`;
+}
+
+/**
+ * Full usage-payload pipeline. Unprocessable payloads (invalid JSON or schema
+ * failures) are written to the MQTT dead-letter queue (#1375). With
+ * `{ replay: true }` (DLQ retry) the duplicate check is skipped — the payload
+ * was never processed — and a still-invalid payload throws
+ * MqttPayloadRejectedError instead of being dead-lettered a second time.
+ */
+export async function processMqttMessage(topic: string, payload: Buffer, options: { replay?: boolean } = {}): Promise<void> {
   if (handleDiagnosticResultTopic(topic, payload)) return;
 
   const meterId = topic.split("/")[2];
   const rawStr = payload.toString();
+  const reject = (error: string): void => {
+    if (options.replay) throw new MqttPayloadRejectedError(error);
+    recordDlqEntry({ topic, rawPayload: rawStr, error });
+  };
 
   let raw: unknown;
   try {
@@ -762,27 +783,32 @@ export async function processMqttMessage(topic: string, payload: Buffer): Promis
   } catch (err) {
     // Include the raw payload to aid debugging; do not rethrow so the bridge keeps running
     logger.error('Malformed MQTT payload, skipping', { topic, raw: rawStr, err });
+    reject(`Invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
 
   if (await processSourceUsage(topic, raw)) return;
-  if (isDuplicateMessage(topic, payload)) {
+  if (!options.replay && isDuplicateMessage(topic, payload)) {
     logger.warn("Duplicate MQTT message ignored (already processed)", { topic });
     return;
   }
   // Merge meterId from the topic so the full { meterId, units, cost } triple is validated together
   const parsed = UsageUpdateSchema.safeParse(raw as object);
   if (!parsed.success) {
+    const flat = parsed.error.flatten();
     logger.error("Invalid MQTT payload (schema validation failed)", {
       event: "mqtt_payload_invalid",
       topic,
       raw: rawStr,
-      errors: parsed.error.flatten().fieldErrors,
+      errors: flat.fieldErrors,
     });
+    reject(describeSchemaErrors(flat.fieldErrors as Record<string, string[] | undefined>, flat.formErrors));
     return;
   }
 
   const { units, cost } = parsed.data;
+  // #1377: a schema-valid usage payload confirms the meter is operational.
+  noteRecoverySignal(meterId, "usage");
 
   if (isGridExportReading(raw as Record<string, unknown>, units)) {
     logger.info("Grid export received from IoT bridge", {
@@ -1159,6 +1185,8 @@ function startMqttBridge() {
     mqttMessages.inc({ topic: labelTopic });
     if (segments[3] === "heartbeat") {
       handleHeartbeatMessage(segments[2], payload);
+      // #1377: confirmation signal for pending post-recovery smoke tests.
+      noteRecoverySignal(segments[2], "heartbeat");
       return;
     }
     if (segments[3] === "tamper") {
@@ -1240,6 +1268,7 @@ function startMqttBridge() {
         raw = JSON.parse(payload.toString());
       } catch (err) {
         logger.error("Invalid MQTT payload (not JSON)", { topic, err });
+        recordDlqEntry({ topic, rawPayload: payload, error: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}` });
         return;
       }
 
@@ -1251,14 +1280,22 @@ function startMqttBridge() {
       }
       const parsed = UsageUpdateSchema.safeParse(raw as object);
       if (!parsed.success) {
+        const flat = parsed.error.flatten();
         logger.error("Invalid MQTT payload (schema validation failed)", {
           event: "mqtt_payload_invalid",
           topic,
-          errors: parsed.error.flatten().fieldErrors,
+          errors: flat.fieldErrors,
+        });
+        recordDlqEntry({
+          topic,
+          rawPayload: payload,
+          error: describeSchemaErrors(flat.fieldErrors as Record<string, string[] | undefined>, flat.formErrors),
         });
         return;
       }
       const { units, cost, timestamp, sequence } = parsed.data;
+      // #1377: a schema-valid usage payload confirms the meter is operational.
+      noteRecoverySignal(meterId, "usage");
 
       // Issue #990: bidirectional meters report exports separately — route
       // them to record_grid_export instead of the import/usage path.

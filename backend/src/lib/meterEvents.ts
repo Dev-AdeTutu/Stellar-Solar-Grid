@@ -11,6 +11,7 @@ export type MeterEventType =
   | "tamper_alert"
   | "firmware_update"
   | "shadow_flush"
+  | "shadow_conflict"
   | "self_healing_recovery"
   | "self_healing_escalation";
 

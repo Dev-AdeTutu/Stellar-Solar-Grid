@@ -139,6 +139,7 @@ import { carbonCreditsRouter } from "./routes/carbonCredits.js";
 import { p2pTradingRouter } from "./routes/p2pTrading.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
 import { adminAlertsRouter } from "./routes/adminAlerts.js";
+import { adminMqttDlqRouter } from "./routes/adminMqttDlq.js";
 import { paymentHistoryRouter } from "./routes/paymentHistory.js";
 import { adminHealthReportsRouter } from "./routes/adminHealthReports.js";
 import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";
@@ -399,6 +400,8 @@ app.use("/api/market/analytics", marketTradeAnalyticsRouter);
 app.use("/api/admin", writeLimiter, adminHealthReportsRouter);
 app.use("/api/admin/dashboard", adminDashboardRouter);
 app.use("/api/admin/alerts", adminAlertsRouter);
+// #1375: MQTT dead-letter queue inspection / replay / discard
+app.use("/api/admin/mqtt/dlq", adminMqttDlqRouter);
 // #941: grid resilience scoring
 app.use("/api/grid", gridResilienceRouter);
 app.use("/api/grid-services", gridServicesRouter);

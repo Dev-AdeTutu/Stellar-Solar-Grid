@@ -127,6 +127,9 @@ paymentsRouter.post(
       StellarSdk.nativeToScVal(BigInt(amount), { type: "i128" }),
       StellarSdk.nativeToScVal(payer, { type: "address" }),
       memoScVal,
+      // Issue #1379: idempotency nonce (ms since epoch); duplicates are
+      // rejected on-chain with DuplicatePayment.
+      StellarSdk.nativeToScVal(BigInt(Date.now()), { type: "u64" }),
     ]);
     recordMeterEventSafely({ meterId, eventType: "payment", dedupeKey: `payment:${hash}`, payload: { transactionHash: hash, amount: String(amount), payer } });
     saveReceipt({

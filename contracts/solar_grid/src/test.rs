@@ -90,7 +90,7 @@ mod additional_tests {
         
         // Try to make payment - should work but meter should become active
         token_admin_client.mint(&owner, &1_000_000_i128);
-        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily);
+        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily, &0u64);
         
         // Verify meter is now active
         assert!(client.check_access(&meter_id));
@@ -124,7 +124,7 @@ mod additional_tests {
         client.allowlist_add(&owner);
         client.register_meter(&meter_id, &owner);
         token_admin_client.mint(&owner, &5_000_000_i128);
-        client.make_payment(&meter_id, &owner, &5_000_000_i128, &PaymentPlan::Daily);
+        client.make_payment(&meter_id, &owner, &5_000_000_i128, &PaymentPlan::Daily, &0u64);
         
         // Test large usage update
         env.mock_all_auths_allowing_non_root_auth();
@@ -254,7 +254,7 @@ mod batch_and_market_tests {
         client.allowlist_add(owner);
         client.register_meter(meter_id, owner);
         token_admin_client.mint(owner, &10_000_000_i128);
-        client.make_payment(meter_id, owner, &10_000_000_i128, &PaymentPlan::Daily);
+        client.make_payment(meter_id, owner, &10_000_000_i128, &PaymentPlan::Daily, &0u64);
     }
 
     #[test]
@@ -614,8 +614,8 @@ mod batch_and_market_tests {
         let owner = Address::generate(&env);
         let meter_id = setup_reputation_meter(&env, &client, &token_address, &owner);
 
-        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily);
-        client.make_payment(&meter_id, &owner, &2_000_000_i128, &PaymentPlan::Daily);
+        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily, &0u64);
+        client.make_payment(&meter_id, &owner, &2_000_000_i128, &PaymentPlan::Daily, &0u64);
 
         let history = client.get_payment_history(&owner);
         assert_eq!(history.len(), 2);
@@ -638,7 +638,7 @@ mod batch_and_market_tests {
 
         // Many on-time payments -> score capped at 100.
         for _ in 0..50 {
-            client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily);
+            client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily, &0u64);
         }
         let full = client.get_reputation(&owner);
         assert_eq!(full.score, 100);
@@ -649,7 +649,7 @@ mod batch_and_market_tests {
         let (env, client, _admin, token_address) = setup_with_token();
         let owner = Address::generate(&env);
         let meter_id = setup_reputation_meter(&env, &client, &token_address, &owner);
-        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily);
+        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily, &0u64);
 
         let did = String::from_str(&env, "did:stellar:GABC123");
         client.set_did(&owner, &did);
@@ -664,7 +664,7 @@ mod batch_and_market_tests {
         let (env, client, _admin, token_address) = setup_with_token();
         let owner = Address::generate(&env);
         let meter_id = setup_reputation_meter(&env, &client, &token_address, &owner);
-        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily);
+        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily, &0u64);
 
         // Score is queryable by address independent of any meter binding.
         let by_addr = client.get_reputation(&owner);
@@ -677,7 +677,7 @@ mod batch_and_market_tests {
         let (env, client, _admin, token_address) = setup_with_token();
         let owner = Address::generate(&env);
         let meter_id = setup_reputation_meter(&env, &client, &token_address, &owner);
-        client.make_payment(&meter_id, &owner, &1_234_567_i128, &PaymentPlan::Daily);
+        client.make_payment(&meter_id, &owner, &1_234_567_i128, &PaymentPlan::Daily, &0u64);
 
         let record = client.get_reputation(&owner);
         // Aggregate only: total_paid is a sum, not the individual amount.
@@ -703,7 +703,7 @@ mod batch_and_market_tests {
         client.allowlist_add(owner);
         client.register_meter(meter_id, owner);
         token_admin_client.mint(owner, &10_000_000_i128);
-        client.make_payment(meter_id, owner, &10_000_000_i128, &PaymentPlan::Daily);
+        client.make_payment(meter_id, owner, &10_000_000_i128, &PaymentPlan::Daily, &0u64);
     }
 
     #[test]
@@ -1189,7 +1189,7 @@ mod batch_and_market_tests {
         let meter_id = setup_bundle_meter(&env, &client, &token_address, &owner);
 
         // Regular balance via a time-based payment.
-        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily);
+        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily, &0u64);
         let regular_before = client.get_meter(&meter_id).unwrap().balance;
 
         client.create_bundle(

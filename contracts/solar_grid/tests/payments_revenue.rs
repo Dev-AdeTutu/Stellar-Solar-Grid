@@ -175,7 +175,7 @@ fn referral_credit_accrues_on_referred_payments() {
 
     fx.mint(&payer, 1_000);
     fx.client
-        .make_payment(&meter, &payer, &1_000, &PaymentPlan::Daily, &None);
+        .make_payment(&meter, &payer, &1_000, &PaymentPlan::Daily, &None, &0u64);
     assert_eq!(fx.client.get_referral_credit(&referrer), 100);
     let stats = fx.client.get_referral_stats(&referrer);
     assert_eq!((stats.referred_count, stats.total_credits), (1, 100));
