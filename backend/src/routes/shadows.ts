@@ -12,7 +12,8 @@ import { Router } from "express";
 import {
   delta,
   getHistory,
-  getShadow,
+  getShadowRecoveryAuditLog,
+  getShadowValidated,
   markOffline,
   syncOnConnect,
   updateDesired,
@@ -28,9 +29,23 @@ function isPatch(body: unknown): body is Record<string, unknown> {
 
 export const shadowsRouter = Router();
 
-shadowsRouter.get("/:meterId", (req, res) => {
-  const s = getShadow(req.params.meterId);
-  res.json({ meterId: s.meterId, desired: s.desired, reported: s.reported, delta: delta(s.meterId), version: s.version, online: s.online, lastSeenAt: s.lastSeenAt });
+shadowsRouter.get("/:meterId", async (req, res) => {
+  const { shadow: s, recovered, recovery } = await getShadowValidated(req.params.meterId);
+  res.json({
+    meterId: s.meterId,
+    desired: s.desired,
+    reported: s.reported,
+    delta: delta(s.meterId),
+    version: s.version,
+    online: s.online,
+    lastSeenAt: s.lastSeenAt,
+    checksum: s.checksum,
+    ...(recovered ? { recovered: true, recovery } : {}),
+  });
+});
+
+shadowsRouter.get("/:meterId/recovery-audit", (req, res) => {
+  res.json({ meterId: req.params.meterId, audit: getShadowRecoveryAuditLog(req.params.meterId) });
 });
 
 shadowsRouter.patch("/:meterId/desired", (req, res) => {
