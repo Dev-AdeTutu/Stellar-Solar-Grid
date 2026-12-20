@@ -11,6 +11,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { logger } from "./logger.js";
+import { publishFleetEvent } from "./fleetEvents.js";
 import { getDb } from "./db.js";
 import { publishCommand } from "./mqttBridge.js";
 
@@ -267,6 +268,11 @@ export function checkStaleMeters(now = Date.now()): string[] {
     if (!state.alerted && now - state.lastHeartbeat >= RED_AFTER_MS) {
       state.alerted = true;
       alerted.push(state.meterId);
+      publishFleetEvent(
+        "heartbeat_failure",
+        state.meterId,
+        `No heartbeat from meter ${state.meterId} since ${new Date(state.lastHeartbeat).toISOString()}`,
+      );
       const stale = now - state.lastHeartbeat > STALE_AFTER_MS;
       logger.warn(
         {

@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { registerDatabase } from "./databaseLifecycle.js";
 import { SqlitePool } from "./sqlitePool.js";
 import { logger } from "./logger.js";
+import { publishFleetEvent, type FleetEventType } from "./fleetEvents.js";
 
 export type MeterEventType =
   | "payment"
@@ -93,7 +94,31 @@ export function recordMeterEvent(input: {
     return existing ? decodeRow(existing) : null;
   }
   const row = pool.primaryDb().prepare("SELECT * FROM meter_events WHERE id = ?").get(id) as MeterEventRow | undefined;
+  const fleetType = FLEET_EVENT_MAP[input.eventType];
+  if (fleetType) {
+    publishFleetEvent(fleetType, meterId, fleetSummary(input.eventType, meterId, input.payload), createdAt);
+  }
   return row ? decodeRow(row) : null;
+}
+
+/** #1385 — meter events that are also pushed to the admin fleet stream. */
+const FLEET_EVENT_MAP: Partial<Record<MeterEventType, FleetEventType>> = {
+  payment: "payment_confirmed",
+  deactivation: "meter_deactivated",
+  tamper_alert: "tamper_alert",
+};
+
+function fleetSummary(type: MeterEventType, meterId: string, payload?: Record<string, unknown>): string {
+  switch (type) {
+    case "payment":
+      return `Payment confirmed for meter ${meterId}${payload?.amount !== undefined ? ` (${String(payload.amount)})` : ""}`;
+    case "deactivation":
+      return `Meter ${meterId} deactivated`;
+    case "tamper_alert":
+      return `Tamper alert on meter ${meterId}${payload?.reason ? `: ${String(payload.reason)}` : ""}`;
+    default:
+      return `${type} on meter ${meterId}`;
+  }
 }
 
 export function recordMeterEventSafely(input: Parameters<typeof recordMeterEvent>[0]): void {

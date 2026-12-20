@@ -15,7 +15,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     bundleIdentifier: "com.stellarsolargrid.app",
     infoPlist: {
       ...config.ios?.infoPlist,
-      NSFaceIDUsageDescription: "Use Face ID to unlock your Solar Grid dashboard.",
+      NSFaceIDUsageDescription: "Use Face ID to unlock your Solar Grid dashboard and confirm large payments.",
     },
   },
   android: {
@@ -32,6 +32,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     ...config.extra,
     backendUrl: process.env.EXPO_PUBLIC_BACKEND_URL,
     webAppUrl: process.env.EXPO_PUBLIC_WEB_APP_URL,
+    biometricPaymentThresholdUnits:
+      process.env.EXPO_PUBLIC_BIOMETRIC_PAYMENT_THRESHOLD_UNITS ?? process.env.BIOMETRIC_PAYMENT_THRESHOLD_UNITS,
     eas: { projectId: process.env.EAS_PROJECT_ID },
   },
 });

@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { publishFleetEvent } from "../lib/fleetEvents.js";
 import { touchMeterActivity } from "../lib/meterHealth.js";
 import { resolveMeterLocation, saveMeterLocation, LocationError } from "../lib/meterGeo.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
@@ -1415,6 +1416,7 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(meter_id, { type: "symbol" }),
         StellarSdk.nativeToScVal(owner, { type: "address" }),
       ]);
+      publishFleetEvent("meter_registered", meter_id, `Meter ${meter_id} registered to ${owner}`);
       if (location) {
         saveMeterLocation(meter_id, location);
         return res.json({ hash, location: { country: location.country, region: location.region } });

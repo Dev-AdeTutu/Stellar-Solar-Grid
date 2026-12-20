@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import Navbar from "@/components/Navbar";
 import { env } from "@/lib/env";
+import FleetStreamPanel from "@/components/admin/FleetStreamPanel";
 
 const API = env.NEXT_PUBLIC_BACKEND_URL;
 const STROOPS_PER_XLM = 10_000_000;
@@ -758,6 +759,7 @@ export default function AdminPage() {
         <div className="space-y-6">
           {activeTab === "overview" && (
             <>
+              <FleetStreamPanel />
               <AnalyticsPanel />
               <SystemHealthPanel />
             </>
