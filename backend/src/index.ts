@@ -137,6 +137,7 @@ import { exportRouter } from "./routes/export.js";
 import { pricingRouter } from "./routes/pricing.js";
 import { carbonCreditsRouter } from "./routes/carbonCredits.js";
 import { p2pTradingRouter } from "./routes/p2pTrading.js";
+import { startOfferExpiryJob } from "./lib/offerExpiryJob.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
 import { adminAlertsRouter } from "./routes/adminAlerts.js";
 import { paymentHistoryRouter } from "./routes/paymentHistory.js";
@@ -549,6 +550,7 @@ httpServer.listen(PORT, () => {
   console.log(`Backend listening on port ${PORT}`);
   startTheftMonitor();
   startEventIndexer();
+startOfferExpiryJob();
   startRecommendationWorker();
 });
 
