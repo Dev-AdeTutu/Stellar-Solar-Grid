@@ -1,0 +1,58 @@
+name: Dependabot auto-merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-latest
+    # Only act on PRs opened by Dependabot.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    env:
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Security-critical packages always require human review.
+      BLOCKED_PACKAGES: "jsonwebtoken helmet express-rate-limit"
+    steps:
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check eligibility
+        id: check
+        env:
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          DEPS: ${{ steps.meta.outputs.dependency-names }}
+        run: |
+          eligible=true
+          if [ "$UPDATE_TYPE" != "version-update:semver-patch" ]; then
+            echo "Not a patch bump ($UPDATE_TYPE) - manual review required"; eligible=false
+          fi
+          for pkg in $BLOCKED_PACKAGES; do
+            if echo ",$DEPS," | tr -d ' ' | grep -q ",$pkg,"; then
+              echo "Security-critical package $pkg - manual review required"; eligible=false
+            fi
+          done
+          # Only manifest / lock files may be touched.
+          files=$(gh pr diff "$PR_URL" --name-only)
+          echo "$files"
+          if echo "$files" | grep -vEq '(^|/)(package\.json|package-lock\.json|Cargo\.toml|Cargo\.lock)$'; then
+            echo "PR touches non-manifest files - manual review required"; eligible=false
+          fi
+          echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
+
+      - name: Label and enable auto-merge
+        if: steps.check.outputs.eligible == 'true'
+        run: |
+          gh label create dependabot-auto-merge --color 0e8a16 \
+            --description "Patch update auto-merged after passing CI" 2>/dev/null || true
+          gh pr edit "$PR_URL" --add-label dependabot-auto-merge
+          # --auto waits for all required CI checks to pass before merging.
+          gh pr merge "$PR_URL" --auto --squash
