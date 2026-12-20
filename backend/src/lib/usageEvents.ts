@@ -25,6 +25,9 @@ const MAX_RETRIES = MAX_RETRY_ATTEMPTS;
 const BUFFERED_USAGE_RETRY_INTERVAL_MS = Number(
   process.env.BUFFERED_USAGE_RETRY_INTERVAL_MS ?? 1_000,
 );
+/** Cap on the in-memory replay queue so a prolonged SQLite write block
+ * cannot grow memory without bound (Issue #1298). */
+const MAX_BUFFERED_USAGE_EVENTS = Math.max(1, Number(process.env.MAX_BUFFERED_USAGE_EVENTS ?? 10_000));
 
 // ── #1045: state channels for off-chain usage micro-transactions ────────────
 //
@@ -1088,6 +1091,17 @@ export async function persistAndSubmitUsageEvent(
     if (!isTransientSqliteWriteError(error)) {
       logger.error("Failed to persist usage event", { meterId: input.meterId, err: error });
       throw error;
+    }
+    // Bound the replay queue: when full, drop the oldest buffered event so a
+    // prolonged WAL checkpoint cannot exhaust memory (Issue #1298).
+    if (bufferedUsageEvents.length >= MAX_BUFFERED_USAGE_EVENTS) {
+      const dropped = bufferedUsageEvents.shift()!;
+      logger.error("SQLite write path blocked and replay queue is full; dropping oldest buffered usage event", {
+        meterId: dropped.input.meterId,
+        droppedAt: dropped.bufferedAt,
+        queuedCount: bufferedUsageEvents.length,
+        err: error,
+      });
     }
     bufferedUsageEvents.push({ input: { ...input }, bufferedAt: new Date().toISOString() });
     logger.error("SQLite write path is blocked; usage event buffered in memory for replay", {
