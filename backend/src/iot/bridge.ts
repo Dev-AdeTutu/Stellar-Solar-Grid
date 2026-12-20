@@ -30,6 +30,7 @@ import { processTamperEvent } from "../lib/tamperDetection.js";
 import { sendLowBalanceNotification } from "../lib/pushNotifications.js";
 import { emailLowBalance } from "../lib/billing.js";
 import { UsageUpdateSchema } from "../lib/validation.js";
+import { checkMeterMessage, meterIdFromInboundTopic, rateLimitPerMeter } from "../lib/mqttRateLimit.js";
 import {
   adminInvoke,
   contractQuery,
@@ -1194,6 +1195,39 @@ function startMqttBridge() {
     }
     if (handleDeviceTelemetryTopic(topic, payload)) return;
     if (handleGridServiceTelemetryTopic(topic, payload)) return;
+    // #1295: per-meter MQTT rate limiting — drop flood traffic before any
+    // usage processing, alert once per violating window, and auto-suspend
+    // after 3 consecutive violating windows.
+    if (/^solargrid\/meters\/[^/]+\/usage$/.test(topic)) {
+      const limitedMeterId = meterIdFromInboundTopic(topic);
+      if (limitedMeterId) {
+        const rate = checkMeterMessage(limitedMeterId);
+        if (rate.decision !== "allow") {
+          if (rate.newViolationWindow) {
+            try {
+              client?.publish(
+                `solargrid/meters/${limitedMeterId}/alerts`,
+                JSON.stringify({
+                  type: rate.justSuspended ? "mqtt_channel_suspended" : "mqtt_rate_limit_exceeded",
+                  meterId: limitedMeterId,
+                  limitPerMinute: rateLimitPerMeter(),
+                  timestamp: Date.now(),
+                }),
+                { qos: 1 },
+              );
+            } catch {
+              // best-effort alert; the drop is logged below
+            }
+            logger.warn("MQTT rate limit exceeded; dropping usage message", {
+              meterId: limitedMeterId,
+              suspended: rate.justSuspended,
+              topic,
+            });
+          }
+          return;
+        }
+      }
+    }
     try {
       if (/\/(telemetry|ack)$/.test(topic)) {
         await processOperationalMessage(topic, payload, Boolean(packet?.retain));
