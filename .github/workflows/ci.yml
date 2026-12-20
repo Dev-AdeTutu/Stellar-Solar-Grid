@@ -72,3 +72,12 @@ jobs:
             echo "Admin secret appeared in e2e logs - failing CI"
             exit 1
           fi
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify ADR format
+        run: ./scripts/check-adr.sh
+      - name: Verify locale keys
+        run: node scripts/check-locales.js

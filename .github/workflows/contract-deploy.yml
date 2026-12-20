@@ -6,6 +6,8 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    outputs:
+      contract_id: ${{ steps.deploy.outputs.contract_id }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -82,4 +84,46 @@ jobs:
             echo "| Local | \`${LOCAL_LOWER}\` |" >> $GITHUB_STEP_SUMMARY
             echo "| On-chain | \`${ONCHAIN_LOWER}\` |" >> $GITHUB_STEP_SUMMARY
             exit 1
+          fi
+
+  smoke-test:
+    needs: deploy
+    runs-on: ubuntu-latest
+    env:
+      CONTRACT_ID: ${{ needs.deploy.outputs.contract_id }}
+      ADMIN_SECRET_KEY: ${{ secrets.ADMIN_SECRET_KEY }}
+      ADMIN_PUBLIC_KEY: ${{ secrets.ADMIN_PUBLIC_KEY }}
+      METER_ID: SMOKETEST-${{ github.run_id }}
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Stellar CLI
+        run: cargo install --locked stellar-cli
+      - name: Run smoke test
+        id: smoke
+        run: |
+          set -o pipefail
+          inv() { stellar contract invoke --id "$CONTRACT_ID" --source "$ADMIN_SECRET_KEY" --network testnet -- "$@"; }
+          echo "## Contract smoke test (\`$CONTRACT_ID\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Step | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          step() { local name="$1"; shift; if out=$("$@" 2>&1); then echo "| $name | ✅ \`${out//$'\n'/ }\` |" >> "$GITHUB_STEP_SUMMARY"; echo "$out"; else echo "| $name | ❌ \`${out//$'\n'/ }\` |" >> "$GITHUB_STEP_SUMMARY"; exit 1; fi; }
+          step "get_all_meters(0,10)" inv get_all_meters
+          step "register_meter $METER_ID" inv register_meter --meter_id "$METER_ID" --owner "$ADMIN_PUBLIC_KEY"
+          ACCESS=$(step "check_access (expect false)" inv check_access --meter_id "$METER_ID" | tail -1)
+          if [ "$ACCESS" != "false" ]; then echo "| check_access assertion | ❌ got $ACCESS |" >> "$GITHUB_STEP_SUMMARY"; exit 1; fi
+          step "deactivate_meter (expect success)" inv deactivate_meter --meter_id "$METER_ID"
+      - name: Clean up test meter
+        if: always()
+        run: |
+          stellar contract invoke --id "$CONTRACT_ID" --source "$ADMIN_SECRET_KEY" --network testnet \
+            -- set_active --meter_id "$METER_ID" --active false || echo "cleanup: meter already inactive or not registered"
+      - name: Notify admin on failure
+        if: failure()
+        env:
+          ADMIN_WEBHOOK_URL: ${{ secrets.ADMIN_WEBHOOK_URL }}
+        run: |
+          MSG="Contract smoke test FAILED for $CONTRACT_ID (run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          echo "::error::$MSG"
+          if [ -n "$ADMIN_WEBHOOK_URL" ]; then
+            curl -sf -X POST -H 'Content-Type: application/json' -d "{\"text\":\"$MSG\"}" "$ADMIN_WEBHOOK_URL" || true
           fi

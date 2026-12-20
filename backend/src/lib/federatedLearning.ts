@@ -309,6 +309,23 @@ export function computeRoundEpsilon(sensitivity: number, noiseMultiplier: number
   return sensitivity / noiseMultiplier;
 }
 
+/**
+ * Cumulative epsilon after `rounds` Gaussian-mechanism rounds using the
+ * Rényi-DP (moments accountant) bound:
+ *   RDP(α) = rounds · α / (2 z²),  ε = min_α RDP(α) + ln(1/δ) / (α − 1)
+ * where z is the noise multiplier. Tighter than basic composition.
+ */
+export function computeRdpEpsilon(rounds: number, noiseMultiplier: number, delta: number): number {
+  if (rounds <= 0) return 0;
+  if (noiseMultiplier <= 0 || delta <= 0) return Infinity;
+  let best = Infinity;
+  for (let alpha = 1.25; alpha <= 256; alpha += alpha < 10 ? 0.25 : 1) {
+    const eps = (rounds * alpha) / (2 * noiseMultiplier ** 2) + Math.log(1 / delta) / (alpha - 1);
+    if (eps < best) best = eps;
+  }
+  return best;
+}
+
 export async function getPrivacyBudget(): Promise<PrivacyBudget> {
   const record = await prisma.federatedPrivacyBudget.findFirst();
   if (!record) {
@@ -639,6 +656,7 @@ export async function aggregateRound(roundId: string): Promise<AggregationResult
       {
         roundId,
         epsilon: roundEpsilon,
+        cumulativeEpsilonRdp: computeRdpEpsilon(round.roundNumber, dpConfig.noiseMultiplier, budget.delta),
         delta: budget.delta,
         spentEpsilon: budget.spentEpsilon,
         remainingEpsilon: budget.remainingEpsilon,

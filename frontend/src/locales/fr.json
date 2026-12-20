@@ -271,5 +271,77 @@
       "fr": "Français",
       "es": "Espagnol"
     }
+  },
+  "delegation": {
+    "title": "Délégation de compte",
+    "addDelegate": "Ajouter un délégué",
+    "delegateAddress": "Adresse du délégué",
+    "permissions": "Autorisations",
+    "viewOnly": "Lecture seule",
+    "pay": "Payer",
+    "admin": "Administrateur",
+    "expiry": "Expiration",
+    "remove": "Supprimer",
+    "noDelegates": "Aucun délégué ajouté pour l’instant.",
+    "added": "Délégué ajouté avec succès.",
+    "removed": "Délégué supprimé avec succès."
+  },
+  "technician": {
+    "title": "Portail technicien",
+    "workOrders": "Ordres de travail",
+    "assignedTo": "Attribué à",
+    "complete": "Terminer",
+    "notes": "Notes",
+    "scanMeter": "Scanner le compteur",
+    "uploadPhoto": "Téléverser une photo",
+    "noOrders": "Aucun ordre de travail attribué."
+  },
+  "seasonal": {
+    "currentSeason": "Saison actuelle",
+    "multiplier": "Multiplicateur de tarif",
+    "history": "Historique saisonnier",
+    "comparison": "Comparaison saisonnière"
+  },
+  "surveys": {
+    "title": "Enquêtes de satisfaction client",
+    "nps": "Net Promoter Score",
+    "promoters": "Promoteurs",
+    "passives": "Passifs",
+    "detractors": "Détracteurs",
+    "responses": "Réponses",
+    "averageScore": "Score moyen"
+  },
+  "offlinePayment": {
+    "title": "Pas d’internet ? Payez par SMS",
+    "close": "Fermer",
+    "offlineNotice": "Vous êtes hors ligne. Utilisez le code QR ci-dessous pour payer hors ligne.",
+    "qrLabel": "Code QR pour paiement hors ligne",
+    "scanOffline": "📲 Scannez le QR pour payer hors ligne",
+    "qrTitle": "Code QR de paiement hors ligne",
+    "scanInstructions": "Scannez avec votre téléphone pour lancer un paiement SMS hors ligne",
+    "smsFormat": "Format du SMS",
+    "sendSmsFormat": "Envoyez un SMS au format suivant :",
+    "example": "Exemple",
+    "copyExample": "Copier l’exemple de SMS",
+    "copied": "✓ Copié",
+    "copy": "Copier",
+    "copyFailed": "Copie automatique impossible. Sélectionnez et copiez le texte ci-dessous :",
+    "manualCopy": "Texte du SMS à copier manuellement",
+    "sendTo": "Envoyer à :",
+    "planCodes": "Codes de forfait",
+    "daily": "Journalier",
+    "weekly": "Hebdomadaire",
+    "usageBased": "À la consommation",
+    "whatNext": "Et ensuite ?",
+    "confirmation": "Vous recevrez un SMS de confirmation dans les 60 secondes.",
+    "topUp": "Votre compteur sera rechargé automatiquement.",
+    "recorded": "La transaction est enregistrée sur la blockchain Stellar.",
+    "docs": "📄 Voir la documentation du webhook SMS ↗",
+    "unavailable": "Paiements blockchain indisponibles hors ligne. Utilisez le QR ou le SMS ci-dessus.",
+    "offlinePay": "Hors ligne — utilisez le QR",
+    "sending": "Envoi…",
+    "pay": "Payer",
+    "paymentSuccess": "Paiement SMS demandé. Vérifiez la confirmation sur votre téléphone.",
+    "paymentError": "Impossible de lancer le paiement. Réessayez ou suivez les étapes SMS ci-dessus."
   }
 }

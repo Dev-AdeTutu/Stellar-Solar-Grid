@@ -59,6 +59,10 @@ To prevent unauthorized usage reports or unauthorized meter controls, an Allowli
 
 For local development setup and contributing guidelines, please refer to the [Contributing Guide](CONTRIBUTING.md). For help with common errors, see the [Troubleshooting Guide](TROUBLESHOOTING.md).
 
+## Architecture Decisions
+
+Key design choices are recorded as [Architecture Decision Records](docs/adr/) (MADR format). Start from [`docs/adr/template.md`](docs/adr/template.md) when proposing a new one.
+
 ## Core Features
 
 - **Smart Meter Integration** — IoT meters with real-time usage monitoring and on/off control

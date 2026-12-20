@@ -9,9 +9,10 @@ import esMessages from "@/locales/es.json";
 import deMessages from "@/locales/de.json";
 import zhMessages from "@/locales/zh.json";
 import arMessages from "@/locales/ar.json";
+import ptMessages from "@/locales/pt.json";
 import { env } from "@/lib/env";
 
-export type Locale = "en" | "es" | "fr" | "de" | "zh" | "ar" | "sw";
+export type Locale = "en" | "es" | "fr" | "de" | "zh" | "ar" | "sw" | "pt";
 
 const ALL_LOCALE_OPTIONS: ReadonlyArray<{ value: Locale; label: string }> = [
   { value: "en", label: "English" },
@@ -21,6 +22,7 @@ const ALL_LOCALE_OPTIONS: ReadonlyArray<{ value: Locale; label: string }> = [
   { value: "zh", label: "中文" },
   { value: "ar", label: "العربية" },
   { value: "sw", label: "Kiswahili" },
+  { value: "pt", label: "Português" },
 ];
 
 const configuredLocales = new Set(env.NEXT_PUBLIC_SUPPORTED_LOCALES.split(",").map((value) => value.trim()));
@@ -40,11 +42,13 @@ export const LOCALE_FORMATS: Record<Locale, { intl: string; currency: string }> 
   zh: { intl: "zh-CN", currency: "CNY" },
   ar: { intl: "ar-EG", currency: "EGP" },
   sw: { intl: "sw-KE", currency: "KES" },
+  pt: { intl: "pt-MZ", currency: "MZN" },
 };
 
 const STORAGE_KEY = "sg_locale";
 const SUPPORTED_LOCALES: Locale[] = LOCALE_OPTIONS.map(({ value }) => value);
-const DEFAULT_LOCALE: Locale = "en";
+/** Build-time default locale (NEXT_PUBLIC_LOCALE), falling back to English. */
+const DEFAULT_LOCALE: Locale = normalizeLocale(process.env.NEXT_PUBLIC_LOCALE) ?? "en";
 
 /** Normalise a BCP-47 tag (e.g. "fr-FR") to a supported base locale, or null. */
 function normalizeLocale(tag: string | null | undefined): Locale | null {
@@ -72,6 +76,7 @@ const messages = {
   zh: withFallback(enMessages, zhMessages),
   ar: withFallback(enMessages, arMessages),
   sw: withFallback(enMessages, swMessages),
+  pt: withFallback(enMessages, ptMessages),
 } as Record<Locale, typeof enMessages>;
 
 // ── Context ───────────────────────────────────────────────────────────────

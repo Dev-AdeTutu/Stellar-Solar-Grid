@@ -388,3 +388,11 @@ For a full list of common issues with symptoms, root causes, and step-by-step fi
 ---
 
 For questions, open a [Discussion](../../discussions) or drop a comment on the relevant issue.
+
+## Adding a new locale
+
+1. Copy `frontend/src/locales/en.json` to `frontend/src/locales/<code>.json` and translate every value, keeping the nested key structure. Machine translation is fine as a first pass, but payment-flow strings (`pay.*`, `offlinePayment.*`) must be human-reviewed before merge.
+2. Register the locale in `frontend/src/components/I18nProvider.tsx`: import the messages, then add it to the `Locale` type, `ALL_LOCALE_OPTIONS` (this adds it to the Navbar language switcher), `LOCALE_FORMATS` and the `messages` map.
+3. Add the code to `NEXT_PUBLIC_SUPPORTED_LOCALES` (`frontend/src/lib/env.ts`, `.env.example`, `frontend/.env.example`, `.github/workflows/frontend-ci.yml`).
+4. Run `REQUIRED_LOCALES=<code> node scripts/check-locales.js` to confirm no keys are missing, and add the code to the default list in that script so CI enforces it.
+5. Build with the locale as default: `NEXT_PUBLIC_LOCALE=<code> npm run build` in `frontend/`.
