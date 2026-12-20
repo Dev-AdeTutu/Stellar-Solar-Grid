@@ -65,7 +65,10 @@ adminLakeRouter.post("/lake/query", requireAdminKey, (req, res) => {
     return res.status(400).json({ error: "Queries must select from meter_telemetry" });
   }
 
-  const rows = dataLake.query({});
+  // Partition pruning: restrict the scan to partitions overlapping the requested range.
+  const from = typeof req.body?.from === "string" ? req.body.from : sql.match(/received_at\s*>=?\s*['"]([^'"]+)['"]/i)?.[1];
+  const to = typeof req.body?.to === "string" ? req.body.to : sql.match(/received_at\s*<=?\s*['"]([^'"]+)['"]/i)?.[1];
+  const rows = dataLake.query({ from, to });
   const limitMatch = sql.match(/\bLIMIT\s+(\d+)/i);
   const limit = Math.min(Number(limitMatch?.[1] ?? 10_000), 10_000);
   const meterMatch = sql.match(/meter_id\s*=\s*['"]([^'"]+)['"]/i);
@@ -77,5 +80,17 @@ adminLakeRouter.post("/lake/query", requireAdminKey, (req, res) => {
     truncated: filtered.length > selected.length,
     executionTimeMs: Date.now() - started,
     engine: "hive-ndjson-read-only",
+    partitionPruning: Boolean(from || to),
   });
+});
+
+/** Browse the lake partition metadata registry. */
+adminLakeRouter.get("/lake/partitions", requireAdminKey, (req, res) => {
+  if (!dataLake.registry) return res.status(503).json({ error: "Partition registry not initialised" });
+  const partitions = dataLake.registeredPartitions(
+    dataLake.registry,
+    req.query.from as string | undefined,
+    req.query.to as string | undefined,
+  );
+  return res.json({ partitions, count: partitions.length });
 });

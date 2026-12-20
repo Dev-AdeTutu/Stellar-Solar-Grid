@@ -57,3 +57,15 @@ On S3, an equivalent bucket lifecycle rule (e.g. transition to Glacier after
 ## Tests
 
 `npm run test:lake` — incremental ETL, partitioning, pruning, aggregation, retention.
+
+## Partition metadata registry
+
+Each ETL run upserts a row per touched partition into the SQLite `lake_partitions`
+table (`partition_path, year, month, day, min_ts, max_ts, row_count, size_bytes`).
+When a query carries `from`/`to`, only registered partitions in that range are scanned
+instead of listing every `dt=` directory.
+
+- Backfill existing partitions: `npm run lake:backfill-partitions`
+- Browse the registry: `GET /api/admin/lake/partitions?from=YYYY-MM-DD&to=YYYY-MM-DD` (admin key)
+- `POST /api/admin/lake/query` accepts optional `from`/`to` in the body (or `received_at >= '…'`
+  predicates in the SQL) to enable pruning.

@@ -1,0 +1,6 @@
+# Human review is required for the automation that decides what merges without review,
+# including the list of security-critical packages (jsonwebtoken, helmet,
+# express-rate-limit) that are excluded from Dependabot auto-merge.
+/.github/workflows/dependabot-auto-merge.yml @Dev-AdeTutu
+/.github/dependabot.yml                      @Dev-AdeTutu
+/.github/CODEOWNERS                          @Dev-AdeTutu
