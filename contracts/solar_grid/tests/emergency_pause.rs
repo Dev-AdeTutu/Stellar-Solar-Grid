@@ -18,7 +18,7 @@ fn setup() -> (Env, SolarGridContractClient<'static>, Address, Address) {
 }
 
 #[test]
-fn pause_blocks_payment_and_registration_but_allows_usage_updates() {
+fn pause_blocks_payment_registration_and_usage_updates() {
     let (env, client, _admin, token_address) = setup();
     let token_admin = token::StellarAssetClient::new(&env, &token_address);
     let oracle = Address::generate(&env);
@@ -45,6 +45,23 @@ fn pause_blocks_payment_and_registration_but_allows_usage_updates() {
         Err(Ok(ContractError::ContractPaused))
     );
 
+    // #1381: usage writes are halted too, while reads stay available.
+    assert_eq!(
+        client.try_update_usage(&meter_id, &1_u64, &10_i128),
+        Err(Ok(ContractError::ContractPaused))
+    );
+    let mut batch = soroban_sdk::Vec::new(&env);
+    batch.push_back((meter_id.clone(), 1_u64, 10_i128));
+    assert_eq!(
+        client.try_batch_update_usage(&batch),
+        Err(Ok(ContractError::ContractPaused))
+    );
+    assert_eq!(client.get_meter_balance(&meter_id), 1_000_i128);
+    assert!(has_event_topic(&env, Symbol::new(&env, "contract_paused")));
+
+    client.unpause();
+    assert!(has_event_topic(&env, Symbol::new(&env, "contract_unpaused")));
+    assert_eq!(client.try_unpause(), Err(Ok(ContractError::NotPaused)));
     client.update_usage(&meter_id, &1_u64, &10_i128);
     assert_eq!(client.get_meter_balance(&meter_id), 990_i128);
 }

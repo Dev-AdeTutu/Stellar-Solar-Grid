@@ -220,6 +220,13 @@ The `SolarGrid` contract manages:
 | `update_usage(meter_id, units)` | Called by IoT oracle to update consumption |
 | `deactivate_meter(meter_id)` | Admin-only: immediately deactivate a meter |
 | `batch_deactivate_meters(meter_ids)` | Admin-only: deactivate multiple meters in a single transaction |
+| `upsert_plan(plan_id, name, duration_ledgers, units, price_stroops)` | Admin-only: create/update a custom payment plan (emits `plan:updated`) |
+| `delete_plan(plan_id)` | Admin-only: remove a custom payment plan |
+| `get_plans()` | List admin-configured plans in insertion order |
+| `make_payment_for_plan(meter_id, payer, plan_id, memo)` | Pay using a configured plan; unknown id returns `PlanNotFound` |
+| `pause()` / `unpause()` | Admin-only emergency pause; `make_payment`, `update_usage`, `batch_update_usage` return `ContractPaused` while paused |
+| `propose_common_rule(proposer, resource_id, rule)` / `vote_common_rule(voter, id, approve)` | Commons co-owners propose and vote on `PeakQuota`, `PriorityTier`, `AccessHours` rules (>50% within 48h) |
+| `request_access(member, resource_id, watts)` | Enforces passed commons rules; returns the member's priority tier |
 
 ## Backend API
 

@@ -70,6 +70,7 @@ import { meterHealthRouter } from "./routes/meterHealth.js";
 import { twinDiffRouter } from "./routes/twinDiff.js";
 import { startTwinDivergenceMonitor } from "./lib/twinDiff.js";
 import { adminMeterOpsRouter } from "./routes/adminMeterOps.js";
+import { createAdminContractPauseRouter, getContractPaused } from "./routes/adminContractPause.js";
 import { emergencyContactsRouter } from "./routes/emergencyContacts.js";
 import { supportTicketsRouter } from "./routes/supportTickets.js";
 import { creditScoreRouter } from "./routes/creditScore.js";
@@ -274,6 +275,7 @@ app.use("/api/meters", twinDiffRouter);
 startTwinDivergenceMonitor();
 // #1308 / #1310: admin tamper history, MQTT rate-limit stats
 app.use("/api/admin/meters", adminMeterOpsRouter);
+app.use("/api/admin", writeLimiter, createAdminContractPauseRouter(stellarService));
 app.use("/api/users/emergency-contacts", emergencyContactsRouter);
 app.use("/api/users", writeLimiter, creditScoreRouter);
 app.use("/api/meters", predictionRouter);
@@ -483,8 +485,10 @@ app.get('/api/meters/:meterId/firmware', (req: Request, res: Response) => {
   });
 });
 
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok' });
+app.get('/api/health', async (_req: Request, res: Response) => {
+  // #1381 — surface the on-chain emergency pause flag (null if RPC unreachable).
+  const contractPaused = await getContractPaused(stellarService);
+  res.json({ status: 'ok', contractPaused });
 });
 
 const httpServer = createServer(app);

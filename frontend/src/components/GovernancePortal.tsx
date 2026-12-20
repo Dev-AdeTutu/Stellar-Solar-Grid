@@ -51,6 +51,48 @@ const INITIAL_PROPOSALS: DaoProposal[] = [
   },
 ];
 
+/** Inbound sGOV delegations to the connected voter (#1378). */
+export interface InboundDelegation {
+  delegator: string;
+  tokens: number;
+}
+
+export type CommonRuleType = 'PeakQuota' | 'PriorityTier' | 'AccessHours';
+export type CommonRuleStatus = 'Pending' | 'Passed' | 'Rejected';
+
+/** Energy commons rule proposal voted on by resource co-owners (#1382). */
+export interface CommonRuleProposal {
+  id: number;
+  resourceId: number;
+  ruleType: CommonRuleType;
+  params: string;
+  votesFor: number;
+  votesAgainst: number;
+  coOwners: number;
+  endsAt: number;
+  status: CommonRuleStatus;
+}
+
+const COMMON_RULE_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+/** Effective voting power = own tokens + every token delegated in (0 while delegating out). */
+export function effectiveVotingPower(
+  ownTokens: number,
+  inbound: InboundDelegation[],
+  delegatee: string | null
+): number {
+  if (delegatee) return 0;
+  return ownTokens + inbound.reduce((sum, d) => sum + d.tokens, 0);
+}
+
+/** Resolve a commons proposal: >50% of co-owners passes; expiry auto-rejects. */
+export function resolveCommonRule(p: CommonRuleProposal, now = Date.now()): CommonRuleStatus {
+  if (p.status !== 'Pending') return p.status;
+  if (p.votesFor * 2 > p.coOwners) return 'Passed';
+  if (p.votesAgainst * 2 >= p.coOwners || now > p.endsAt) return 'Rejected';
+  return 'Pending';
+}
+
 export const GovernancePortal: React.FC = () => {
   const [proposals, setProposals] = useState<DaoProposal[]>(INITIAL_PROPOSALS);
   const [userTokens, setUserTokens] = useState<number>(400);
@@ -64,6 +106,87 @@ export const GovernancePortal: React.FC = () => {
   const [tokenCommit, setTokenCommit] = useState<number>(100);
   const [confirmingIds, setConfirmingIds] = useState<number[]>([]);
   const votesInFlight = useRef<Set<number>>(new Set());
+
+  // #1378 — liquid democracy
+  const [delegatee, setDelegatee] = useState<string | null>(null);
+  const [delegateInput, setDelegateInput] = useState('');
+  const [delegateError, setDelegateError] = useState<string | null>(null);
+  const [inboundDelegations] = useState<InboundDelegation[]>([
+    { delegator: 'GC3F...8WQZ', tokens: 120 },
+    { delegator: 'GDL2...4HNA', tokens: 80 },
+  ]);
+  const effectivePower = effectiveVotingPower(userTokens, inboundDelegations, delegatee);
+
+  const handleDelegate = (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = delegateInput.trim();
+    if (!target) return;
+    if (target === 'GUSER...DAO1') {
+      setDelegateError('Cannot delegate to yourself');
+      return;
+    }
+    if (inboundDelegations.some((d) => d.delegator === target)) {
+      setDelegateError('CircularDelegation: this address already delegates to you');
+      return;
+    }
+    setDelegateError(null);
+    setDelegatee(target);
+    setDelegateInput('');
+  };
+
+  // #1382 — energy commons collective-choice rules
+  const [commonRules, setCommonRules] = useState<CommonRuleProposal[]>([
+    {
+      id: 1,
+      resourceId: 1,
+      ruleType: 'PeakQuota',
+      params: '500 W per member',
+      votesFor: 2,
+      votesAgainst: 0,
+      coOwners: 5,
+      endsAt: Date.now() + COMMON_RULE_WINDOW_MS,
+      status: 'Pending',
+    },
+  ]);
+  const [ruleType, setRuleType] = useState<CommonRuleType>('PeakQuota');
+  const [ruleParams, setRuleParams] = useState('');
+  const [votedRules, setVotedRules] = useState<number[]>([]);
+
+  const handleProposeRule = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ruleParams.trim()) return;
+    setCommonRules((prev) => [
+      {
+        id: prev.length + 1,
+        resourceId: 1,
+        ruleType,
+        params: ruleParams.trim(),
+        votesFor: 0,
+        votesAgainst: 0,
+        coOwners: 5,
+        endsAt: Date.now() + COMMON_RULE_WINDOW_MS,
+        status: 'Pending',
+      },
+      ...prev,
+    ]);
+    setRuleParams('');
+  };
+
+  const handleRuleVote = (id: number, approve: boolean) => {
+    if (votedRules.includes(id)) return;
+    setVotedRules((prev) => [...prev, id]);
+    setCommonRules((prev) =>
+      prev.map((r) => {
+        if (r.id !== id || resolveCommonRule(r) !== 'Pending') return r;
+        const next = {
+          ...r,
+          votesFor: approve ? r.votesFor + 1 : r.votesFor,
+          votesAgainst: approve ? r.votesAgainst : r.votesAgainst + 1,
+        };
+        return { ...next, status: resolveCommonRule(next) };
+      })
+    );
+  };
 
   const computeVotingPower = (tokens: number, mode: VotingMode) => {
     if (mode === 'Quadratic') {
@@ -100,6 +223,7 @@ export const GovernancePortal: React.FC = () => {
     }
 
     votesInFlight.current.add(id);
+    if (delegatee || tokenCommit > effectivePower) return;
     const weight = computeVotingPower(tokenCommit, target.votingMode);
 
     // Show the vote immediately, then reconcile it with the server in the background.
@@ -169,6 +293,13 @@ export const GovernancePortal: React.FC = () => {
           <div className="bg-amber-50 border border-amber-200 rounded px-4 py-2">
             <span className="text-xs uppercase text-amber-700 block">Your Governance Balance</span>
             <span className="text-lg font-semibold">{userTokens} sGOV</span>
+          </div>
+          <div className="bg-blue-50 border border-blue-200 rounded px-4 py-2">
+            <span className="text-xs uppercase text-blue-700 block">Effective Voting Power</span>
+            <span className="text-lg font-semibold" data-testid="effective-power">{effectivePower} sGOV</span>
+            <span className="text-xs text-gray-600 block">
+              {delegatee ? `Delegated to ${delegatee}` : 'Not delegating'}
+            </span>
           </div>
           <div className="bg-emerald-50 border border-emerald-200 rounded px-4 py-2">
             <span className="text-xs uppercase text-emerald-700 block">DAO Treasury</span>
@@ -255,7 +386,7 @@ export const GovernancePortal: React.FC = () => {
             <input
               type="number"
               min={1}
-              max={userTokens}
+              max={effectivePower}
               value={tokenCommit}
               onChange={(e) => setTokenCommit(Number(e.target.value))}
               className="border rounded px-2 py-1 text-sm w-28"
@@ -331,6 +462,105 @@ export const GovernancePortal: React.FC = () => {
               </div>
             </div>
           ))}
+        </div>
+      </section>
+
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div className="border rounded-lg p-4 space-y-3 bg-white shadow-sm">
+          <h2 className="text-lg font-semibold">Vote Delegation</h2>
+          <p className="text-xs text-gray-600">
+            Own {userTokens} sGOV + {inboundDelegations.reduce((s, d) => s + d.tokens, 0)} delegated in.
+            Revoking applies to proposals not yet voted.
+          </p>
+          <ul className="text-xs text-gray-700 space-y-1">
+            {inboundDelegations.map((d) => (
+              <li key={d.delegator}>
+                {d.delegator}: <strong>{d.tokens} sGOV</strong>
+              </li>
+            ))}
+          </ul>
+          {delegatee ? (
+            <div className="space-y-2">
+              <p className="text-sm">
+                Delegatee: <strong>{delegatee}</strong>
+              </p>
+              <button
+                type="button"
+                onClick={() => setDelegatee(null)}
+                className="w-full bg-gray-700 text-white rounded py-2 text-sm"
+              >
+                Undelegate
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleDelegate} className="space-y-2">
+              <input
+                value={delegateInput}
+                onChange={(e) => setDelegateInput(e.target.value)}
+                placeholder="Delegatee address (G...)"
+                className="w-full border rounded px-2 py-1 text-sm"
+              />
+              <button type="submit" className="w-full bg-blue-600 text-white rounded py-2 text-sm">
+                Delegate
+              </button>
+            </form>
+          )}
+          {delegateError && <p className="text-xs text-red-600">{delegateError}</p>}
+        </div>
+
+        <div className="md:col-span-2 border rounded-lg p-4 space-y-3 bg-white shadow-sm">
+          <h2 className="text-lg font-semibold">Energy Commons Rules</h2>
+          <form onSubmit={handleProposeRule} className="flex flex-wrap gap-2">
+            <select
+              value={ruleType}
+              onChange={(e) => setRuleType(e.target.value as CommonRuleType)}
+              className="border rounded px-2 py-1 text-sm"
+            >
+              <option value="PeakQuota">Peak quota (W/member)</option>
+              <option value="PriorityTier">Priority tier</option>
+              <option value="AccessHours">Access hours</option>
+            </select>
+            <input
+              value={ruleParams}
+              onChange={(e) => setRuleParams(e.target.value)}
+              placeholder="Parameters, e.g. 500 W or 08:00-18:00"
+              className="flex-1 border rounded px-2 py-1 text-sm"
+            />
+            <button type="submit" className="bg-blue-600 text-white rounded px-3 py-1 text-sm">
+              Propose Rule
+            </button>
+          </form>
+          {commonRules.map((r) => {
+            const status = resolveCommonRule(r);
+            return (
+              <div key={r.id} className="border rounded p-3 text-sm flex justify-between items-center">
+                <div>
+                  <span className="text-xs px-2 py-0.5 rounded bg-gray-100 mr-2">{status}</span>
+                  <strong>{r.ruleType}</strong>: {r.params}
+                  <div className="text-xs text-gray-600">
+                    For {r.votesFor} / Against {r.votesAgainst} of {r.coOwners} co-owners · closes{' '}
+                    {new Date(r.endsAt).toLocaleString()}
+                  </div>
+                </div>
+                {status === 'Pending' && !votedRules.includes(r.id) && (
+                  <div className="space-x-2">
+                    <button
+                      onClick={() => handleRuleVote(r.id, true)}
+                      className="px-3 py-1 bg-green-600 text-white rounded text-xs"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      onClick={() => handleRuleVote(r.id, false)}
+                      className="px-3 py-1 bg-red-600 text-white rounded text-xs"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
     </div>
