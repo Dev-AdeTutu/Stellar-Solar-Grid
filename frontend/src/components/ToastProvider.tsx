@@ -1,8 +1,10 @@
 "use client";
 
-import { createContext, useContext, ReactNode } from "react";
+import { createContext, useContext, ReactNode, useCallback, useMemo } from "react";
 import { useToastStore } from "@/store/toastStore";
 import ToastContainer from "./Toast";
+
+const MAX_TOASTS = 3;
 
 export type ToastOptions = {
   title: string;
@@ -23,7 +25,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const add = useToastStore((s) => s.add);
   const remove = useToastStore((s) => s.remove);
 
-  const showToast = (options: ToastOptions) => {
+  const showToast = useCallback((options: ToastOptions) => {
+    const current = useToastStore.getState().toasts;
+    const overflow = current.length - (MAX_TOASTS - 1);
+    if (overflow > 0) {
+      current.slice(0, overflow).forEach((toast) => remove(toast.id));
+    }
+
     add({
       message: options.title,
       type: options.variant ?? "success",
@@ -31,10 +39,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       actionHref: options.actionHref,
       actionLabel: options.actionLabel,
     });
-  };
+  }, [add, remove]);
+
+  const value = useMemo(
+    () => ({ showToast, dismissToast: remove }),
+    [showToast, remove]
+  );
 
   return (
-    <ToastContext.Provider value={{ showToast, dismissToast: remove }}>
+    <ToastContext.Provider value={value}>
       {children}
       <ToastContainer />
     </ToastContext.Provider>

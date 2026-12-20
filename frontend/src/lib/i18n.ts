@@ -1,23 +1,17 @@
-import en from "@/locales/en.json";
-import fr from "@/locales/fr.json";
-import pt from "@/locales/pt.json";
+export const SUPPORTED_LOCALES = ["en", "es", "fr", "de", "ar", "sw", "zh"] as const;
 
-export const LOCALES = {
-  en: { label: "English", messages: en },
-  fr: { label: "Français", messages: fr },
-  pt: { label: "Português", messages: pt },
-} as const;
-
-export type Locale = keyof typeof LOCALES;
-type Messages = Record<string, string>;
-
-export function getInitialLocale(): Locale {
-  const stored = typeof window !== "undefined" ? localStorage.getItem("locale") : null;
-  const env = process.env.NEXT_PUBLIC_LOCALE;
-  const pick = stored ?? env ?? "en";
-  return pick in LOCALES ? (pick as Locale) : "en";
-}
-
-export function t(locale: Locale, key: string): string {
-  return (LOCALES[locale].messages as Messages)[key] ?? (en as Messages)[key] ?? key;
+export function useTranslation(_namespace?: string) {
+  return {
+    t: (key: string, options?: any) => {
+      if (typeof options === "string") return options;
+      if (options && typeof options === "object") {
+        let text = key;
+        for (const [k, v] of Object.entries(options)) {
+          text = text.replace(new RegExp(`\\{${k}\\}`, "g"), String(v));
+        }
+        return text;
+      }
+      return key;
+    },
+  };
 }

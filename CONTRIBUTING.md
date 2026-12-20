@@ -7,7 +7,9 @@ Thanks for your interest in contributing! This guide covers everything you need 
 - [Getting Started](#getting-started)
 - [Project Structure](#project-structure)
 - [Development Setup](#development-setup)
+- [HTTPS Local Development](#https-local-development)
 - [Running Tests](#running-tests)
+- [Translation Workflow](#translation-workflow)
 - [Coding Standards](#coding-standards)
 - [Security Considerations](#security-considerations)
 - [Troubleshooting](#troubleshooting)
@@ -59,7 +61,7 @@ Stellar-Solar-Grid/
 Make sure you have the following installed on your local machine:
 - **Node.js**: version 20
 - **Rust**: stable version (via [rustup](https://rustup.rs/))
-- **wasm32-unknown-unknown target**: installed via `rustup target add wasm32-unknown-unknown`
+- **wasm32v1-none target**: installed via `rustup target add wasm32v1-none`
 - **Stellar CLI**: latest version (for deploying and invoking contracts)
 - **Docker & Docker Compose**: for running containerized infrastructure (MQTT, checks, etc.)
 
@@ -120,6 +122,78 @@ docker compose up --build
 
 ---
 
+## HTTPS Local Development
+
+The default `docker compose up` setup serves the frontend over plain HTTP on port 80. If you need HTTPS locally (e.g. to test Freighter wallet flows that require a secure origin, or browser APIs restricted to HTTPS), follow the steps below.
+
+This setup uses [mkcert](https://github.com/FiloSottile/mkcert) to generate locally-trusted TLS certificates. It works on **macOS**, **Linux**, and **Windows WSL2** without any browser security warnings.
+
+> **The default HTTP setup is completely unaffected.** The `frontend-https` service is gated behind a Docker Compose profile and will never start unless you explicitly opt in.
+
+### Prerequisites
+
+- **macOS**: [Homebrew](https://brew.sh) must be installed.
+- **Linux / WSL2**: `curl` and `sudo` access are required. `apt-get` is used to install dependencies.
+- **Docker & Docker Compose** (same as the standard setup).
+
+### Step 1 — Generate certificates
+
+A helper script handles mkcert installation and certificate generation across all supported platforms:
+
+```bash
+bash scripts/setup-mkcert.sh
+```
+
+The script will:
+1. Detect your OS (macOS, Linux, or WSL2).
+2. Install `mkcert` if it is not already present.
+3. Run `mkcert -install` to add the local CA to your system trust store (you may be prompted for your password).
+4. Create a `certs/` directory at the repository root.
+5. Generate `certs/localhost.pem` and `certs/localhost-key.pem`.
+
+> **Security note:** The `certs/` directory is listed in `.gitignore`. Never commit your private key (`localhost-key.pem`).
+
+#### WSL2 — trusting the cert in Windows browsers
+
+The script installs the CA into the Linux trust store automatically. To also trust it in native Windows browsers (Chrome, Edge), run the following in an **Administrator PowerShell** terminal after running the script:
+
+```powershell
+Import-Certificate `
+  -FilePath "$(wsl wslpath -w "$(mkcert -CAROOT)/rootCA.pem")" `
+  -CertStoreLocation Cert:\LocalMachine\Root
+```
+
+### Step 2 — Start the HTTPS stack
+
+```bash
+docker compose --profile https up --build
+```
+
+This starts the `frontend-https` service alongside the existing `backend` and `mqtt` services. The HTTPS frontend:
+- Listens on **port 443** (HTTPS, TLS terminated by nginx using your mkcert certs).
+- Listens on **port 80** and issues a **301 redirect** to `https://localhost`.
+- Mounts `./certs` into the container read-only at `/etc/nginx/certs`.
+- Uses `frontend/nginx-https.conf` instead of the default `nginx.conf`.
+
+Open [https://localhost](https://localhost) in your browser — you should see a valid, green padlock.
+
+### Step 3 — Stop the HTTPS stack
+
+```bash
+docker compose --profile https down
+```
+
+### Troubleshooting HTTPS
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `ERR_CERT_AUTHORITY_INVALID` | CA not trusted | Re-run `mkcert -install`, restart your browser |
+| `no such file or directory: ./certs/localhost.pem` | Certs not generated | Run `bash scripts/setup-mkcert.sh` first |
+| Port 80/443 already in use | Default `frontend` service is running | Stop it with `docker compose down` before using the `https` profile |
+| WSL2: cert trusted in Linux but not Windows browser | CA not imported into Windows | Follow the PowerShell import step above |
+
+---
+
 ## Running Tests
 
 ### Smart Contract Tests
@@ -153,6 +227,14 @@ npm run test          # Run test suite
 npm run test:watch    # Run tests in watch mode
 ```
 
+### Translation Workflow
+
+- Treat `frontend/src/locales/en.json` as the canonical message catalog. Add new message keys there first, then translate the same nested key in each locale catalog. Swahili is `frontend/src/locales/sw.json` and should have a translation for every English leaf key; keep any message placeholders such as `{days}`, `{error}`, or `{kwh}` exactly intact.
+- Add the locale code and its display label to the locale options in `frontend/src/components/I18nProvider.tsx`. Add its formatting locale/currency there as well when applicable. `NEXT_PUBLIC_SUPPORTED_LOCALES` in `frontend/.env.example` is a comma-separated build-time allowlist; English is always available as the fallback, and the Navbar language selector uses the configured options.
+- When adding UI text, use `useTranslations` with the catalog namespace rather than hard-coded English. Include focused rendering coverage for the translated UI, and run `npm test -- --runInBand` from `frontend`; the frontend CI workflow runs this Jest command alongside lint and build.
+
+To update the Swahili catalog, copy the key shape from English, translate the values in context, preserve interpolation tokens and markup-safe punctuation, and verify that selecting **Kiswahili** changes rendered dashboard/payment content. Missing translations currently fall back to English, but that fallback should not replace a catalog entry.
+
 ### End-to-End Testing
 
 1. Start all services:
@@ -164,7 +246,7 @@ npm run test:watch    # Run tests in watch mode
    ```bash
    cd contracts
    stellar contract deploy \
-     --wasm target/wasm32-unknown-unknown/release/solar_grid.wasm \
+     --wasm target/wasm32v1-none/release/solar_grid.wasm \
      --network testnet
    ```
 
@@ -238,25 +320,27 @@ npm run test:watch    # Run tests in watch mode
 
 ## Troubleshooting
 
-### Common Issues
+For a full list of common issues with symptoms, root causes, and step-by-step fixes, see the dedicated **[Troubleshooting Guide](TROUBLESHOOTING.md)**.
+
+### Quick reference
 
 **Contract deployment fails:**
-- Ensure you have testnet XLM in your account
-- Check that the WASM file was built successfully
+- Ensure you have testnet XLM in your account (`curl "https://friendbot.stellar.org?addr=YOUR_PUBLIC_KEY"`)
+- Check that the WASM file was built successfully (`make build`)
 - Verify network configuration in Stellar CLI
 
 **Backend fails to start:**
-- Check that all required environment variables are set
-- Ensure MQTT broker is running (via Docker Compose)
-- Verify Stellar RPC endpoint is accessible
+- Check that all required environment variables are set in `backend/.env`
+- Ensure MQTT broker is running (`docker compose up mqtt`)
+- Verify Stellar RPC endpoint is accessible (`curl https://soroban-testnet.stellar.org/`)
 
 **Frontend build errors:**
 - Clear node_modules and reinstall: `rm -rf node_modules package-lock.json && npm install`
-- Check that environment variables match the deployed contract
-- Ensure Freighter wallet is installed and connected to testnet
+- Check that `VITE_CONTRACT_ID` matches the deployed contract
+- Ensure Freighter wallet is installed and set to Testnet
 
 **Tests failing:**
-- For contract tests: ensure `wasm32-unknown-unknown` target is installed
+- For contract tests: ensure `wasm32v1-none` target is installed (`rustup target add wasm32v1-none`)
 - For frontend tests: check that test environment variables are set
 - For integration tests: ensure all services are running
 
@@ -279,7 +363,7 @@ npm run test:watch    # Run tests in watch mode
 2. Make sure the project builds cleanly:
    ```bash
    # Contracts
-   cargo build --target wasm32-unknown-unknown --release
+   cargo build --target wasm32v1-none --release
 
    # Frontend
    cd frontend && npm run build
@@ -307,7 +391,8 @@ For questions, open a [Discussion](../../discussions) or drop a comment on the r
 
 ## Adding a new locale
 
-1. Copy `frontend/src/locales/en.json` to `frontend/src/locales/<code>.json` and translate every value. Machine translation is fine as a first pass — add a `"_TODO"` key noting which strings need human QA (payment strings always do).
-2. Register the locale in `frontend/src/lib/i18n.ts` (`LOCALES`), which adds it to the Navbar language switcher.
-3. Run `node scripts/check-locales.js` to confirm no keys are missing (CI runs this too).
-4. Build with the locale active: `NEXT_PUBLIC_LOCALE=<code> npm run build` in `frontend/`.
+1. Copy `frontend/src/locales/en.json` to `frontend/src/locales/<code>.json` and translate every value, keeping the nested key structure. Machine translation is fine as a first pass, but payment-flow strings (`pay.*`, `offlinePayment.*`) must be human-reviewed before merge.
+2. Register the locale in `frontend/src/components/I18nProvider.tsx`: import the messages, then add it to the `Locale` type, `ALL_LOCALE_OPTIONS` (this adds it to the Navbar language switcher), `LOCALE_FORMATS` and the `messages` map.
+3. Add the code to `NEXT_PUBLIC_SUPPORTED_LOCALES` (`frontend/src/lib/env.ts`, `.env.example`, `frontend/.env.example`, `.github/workflows/frontend-ci.yml`).
+4. Run `REQUIRED_LOCALES=<code> node scripts/check-locales.js` to confirm no keys are missing, and add the code to the default list in that script so CI enforces it.
+5. Build with the locale as default: `NEXT_PUBLIC_LOCALE=<code> npm run build` in `frontend/`.

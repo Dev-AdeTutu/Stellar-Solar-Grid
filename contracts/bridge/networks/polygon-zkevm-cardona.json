@@ -1,0 +1,13 @@
+{
+  "name": "Polygon zkEVM Cardona Testnet",
+  "chainId": 2442,
+  "nativeCurrency": {
+    "name": "Ether",
+    "symbol": "ETH",
+    "decimals": 18
+  },
+  "rpcEnv": "POLYGON_ZK_RPC_URL",
+  "rpcUrl": "https://rpc.cardona.zkevm-rpc.com",
+  "status": "deprecated",
+  "explorer": "https://cardona-zkevm.polygonscan.com"
+}
