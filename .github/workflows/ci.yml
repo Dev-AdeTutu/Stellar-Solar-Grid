@@ -50,3 +50,12 @@ jobs:
           STELLAR_NETWORK: testnet
           CONTRACT_ID: ${{ secrets.CONTRACT_ID }}
           ADMIN_SECRET_KEY: ${{ secrets.ADMIN_SECRET_KEY }}
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify ADR format
+        run: ./scripts/check-adr.sh
+      - name: Verify locale keys
+        run: node scripts/check-locales.js

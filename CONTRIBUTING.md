@@ -304,3 +304,10 @@ npm run test:watch    # Run tests in watch mode
 ---
 
 For questions, open a [Discussion](../../discussions) or drop a comment on the relevant issue.
+
+## Adding a new locale
+
+1. Copy `frontend/src/locales/en.json` to `frontend/src/locales/<code>.json` and translate every value. Machine translation is fine as a first pass — add a `"_TODO"` key noting which strings need human QA (payment strings always do).
+2. Register the locale in `frontend/src/lib/i18n.ts` (`LOCALES`), which adds it to the Navbar language switcher.
+3. Run `node scripts/check-locales.js` to confirm no keys are missing (CI runs this too).
+4. Build with the locale active: `NEXT_PUBLIC_LOCALE=<code> npm run build` in `frontend/`.

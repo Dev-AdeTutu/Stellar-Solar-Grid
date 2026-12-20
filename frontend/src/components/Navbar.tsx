@@ -1,18 +1,30 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useWalletStore } from "@/store/walletStore";
+import { LOCALES, Locale, getInitialLocale, t } from "@/lib/i18n";
 
 const NAV_LINKS = [
-  { href: "/dashboard/user", label: "My Meter" },
-  { href: "/pay", label: "Pay" },
-  { href: "/dashboard/provider", label: "Provider" },
-  { href: "/history", label: "History" },
+  { href: "/dashboard/user", key: "nav.myMeter" },
+  { href: "/pay", key: "nav.pay" },
+  { href: "/dashboard/provider", key: "nav.provider" },
+  { href: "/history", key: "nav.history" },
 ];
 
 export default function Navbar() {
   const { address, connect, disconnect, connectError, clearConnectError } = useWalletStore();
   const [menuOpen, setMenuOpen] = useState(false);
   const [theme, setTheme] = useState("dark");
+  const [locale, setLocale] = useState<Locale>("en");
+
+  useEffect(() => {
+    setLocale(getInitialLocale());
+  }, []);
+
+  const changeLocale = (next: Locale) => {
+    setLocale(next);
+    localStorage.setItem("locale", next);
+    document.documentElement.lang = next;
+  };
 
   useEffect(() => {
     const savedTheme = localStorage.getItem("theme") ?? "dark";
@@ -49,12 +61,24 @@ export default function Navbar() {
               to={l.href}
               className="text-sm text-gray-300 hover:text-white transition"
             >
-              {l.label}
+              {t(locale, l.key)}
             </Link>
           ))}
           <button onClick={toggleTheme} className="text-xl" title="Toggle Theme">
             {theme === "dark" ? "🌙" : "☀️"}
           </button>
+          <select
+            value={locale}
+            onChange={(e) => changeLocale(e.target.value as Locale)}
+            aria-label={t(locale, "nav.language")}
+            className="rounded bg-transparent text-sm text-gray-300 border border-white/10 px-1 py-0.5"
+          >
+            {(Object.keys(LOCALES) as Locale[]).map((code) => (
+              <option key={code} value={code} className="text-black">
+                {LOCALES[code].label}
+              </option>
+            ))}
+          </select>
           <WalletButton address={short} connect={connect} disconnect={disconnect} />
           {address && (
             <button
@@ -139,7 +163,7 @@ export default function Navbar() {
               onClick={closeMenu}
               className="block rounded-lg px-3 py-3 text-sm text-gray-300 hover:bg-white/5 hover:text-white transition"
             >
-              {l.label}
+              {t(locale, l.key)}
             </Link>
           ))}
         </div>

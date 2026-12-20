@@ -1,0 +1,21 @@
+{
+  "_TODO": "Machine-translated first pass; payment.* strings require human QA before merge",
+  "nav.myMeter": "Mon compteur",
+  "nav.pay": "Payer",
+  "nav.provider": "Fournisseur",
+  "nav.history": "Historique",
+  "nav.language": "Langue",
+  "wallet.connect": "Connecter le portefeuille",
+  "wallet.connectShort": "Connecter",
+  "wallet.disconnect": "Déconnecter",
+  "wallet.copied": "Copié !",
+  "payment.title": "Payer l'énergie",
+  "payment.amount": "Montant (XLM)",
+  "payment.submit": "Confirmer le paiement",
+  "payment.success": "Paiement réussi",
+  "payment.failed": "Échec du paiement. Veuillez réessayer.",
+  "dashboard.balance": "Solde du compteur",
+  "dashboard.status": "Statut",
+  "dashboard.active": "Actif",
+  "dashboard.inactive": "Inactif"
+}

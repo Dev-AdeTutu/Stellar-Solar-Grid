@@ -1,0 +1,20 @@
+{
+  "nav.myMeter": "My Meter",
+  "nav.pay": "Pay",
+  "nav.provider": "Provider",
+  "nav.history": "History",
+  "nav.language": "Language",
+  "wallet.connect": "Connect Wallet",
+  "wallet.connectShort": "Connect",
+  "wallet.disconnect": "Disconnect",
+  "wallet.copied": "Copied!",
+  "payment.title": "Pay for Energy",
+  "payment.amount": "Amount (XLM)",
+  "payment.submit": "Confirm Payment",
+  "payment.success": "Payment successful",
+  "payment.failed": "Payment failed. Please try again.",
+  "dashboard.balance": "Meter Balance",
+  "dashboard.status": "Status",
+  "dashboard.active": "Active",
+  "dashboard.inactive": "Inactive"
+}
