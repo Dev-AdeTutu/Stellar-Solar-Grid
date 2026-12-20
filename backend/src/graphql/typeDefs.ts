@@ -11,6 +11,18 @@ export const typeDefs = /* GraphQL */ `
   """Arbitrary JSON value (used for pass-through REST payloads and free-form specs)."""
   scalar JSON
 
+  """ISO 8601 date-time, for example 2026-12-01T00:00:00Z."""
+  scalar DateTime
+
+  enum TelemetryInterval { HOUR DAY WEEK }
+
+  """Units consumed in one bucket, with the balance after its last reading."""
+  type TelemetryPoint {
+    timestamp: DateTime!
+    units_consumed: Float!
+    balance: Float!
+  }
+
   enum HttpMethod { GET POST PUT PATCH DELETE }
 
   # ── Meters, payments, usage ────────────────────────────────────────────────
@@ -467,6 +479,8 @@ export const typeDefs = /* GraphQL */ `
     metersByOwner(address: String!): [Meter!]!
     payments(meterId: String!): [Payment!]!
     usageHistory(meterId: String!, page: Int = 1, pageSize: Int = 20): UsageHistory!
+    """Historical usage bucketed by HOUR, DAY or WEEK (UTC). Errors past TELEMETRY_MAX_BUCKETS."""
+    meterTelemetry(meter_id: ID!, from: DateTime!, to: DateTime!, interval: TelemetryInterval!): [TelemetryPoint!]!
     meterHealth(meterId: String!): MeterHealth
     meterHealthDashboard: MeterHealthDashboard!
     prediction(meterId: String!, balance: Float): Prediction
