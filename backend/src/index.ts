@@ -138,6 +138,8 @@ import { pricingRouter } from "./routes/pricing.js";
 import { carbonCreditsRouter } from "./routes/carbonCredits.js";
 import { p2pTradingRouter } from "./routes/p2pTrading.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
+import { adminAlertsRouter } from "./routes/adminAlerts.js";
+import { paymentHistoryRouter } from "./routes/paymentHistory.js";
 import { adminHealthReportsRouter } from "./routes/adminHealthReports.js";
 import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";
 import { startPricingScheduler } from "./lib/dynamicPricing.js";
@@ -235,6 +237,7 @@ app.use(complianceMonitor);
 app.use("/api/compliance", complianceRouter);
 app.use("/api/benchmarking", benchmarkingRouter);
 app.use("/api/education", educationRouter);
+app.use("/api/meters", paymentHistoryRouter);
 app.use("/api/meters", invoiceRouter);
 app.use("/api/receipts", receiptsRouter);
 app.use("/api/meters", createMeterRouter(stellarService));
@@ -395,6 +398,7 @@ app.use("/api/market/analytics", marketTradeAnalyticsRouter);
 // #880: admin dashboard
 app.use("/api/admin", writeLimiter, adminHealthReportsRouter);
 app.use("/api/admin/dashboard", adminDashboardRouter);
+app.use("/api/admin/alerts", adminAlertsRouter);
 // #941: grid resilience scoring
 app.use("/api/grid", gridResilienceRouter);
 app.use("/api/grid-services", gridServicesRouter);

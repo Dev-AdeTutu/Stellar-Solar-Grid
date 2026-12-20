@@ -1216,6 +1216,51 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /api/meters/{id}/payments:
+    get:
+      summary: Paginated payment history for a meter (payment:received events)
+      tags: [Meters]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: cursor, in: query, schema: { type: string }, description: payment_id of the last item from the previous page }
+      responses:
+        "200":
+          description: Payment page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  payments:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        payment_id: { type: string }
+                        amount_stroops: { type: string }
+                        plan: { type: string }
+                        tx_hash: { type: string }
+                        paid_at: { type: string, format: date-time }
+                  next_cursor: { type: string, nullable: true }
+        "400": { description: Invalid cursor }
+  /api/admin/alerts/bulk-resolve:
+    post:
+      summary: Resolve multiple open alerts atomically with a shared reason
+      tags: [Admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [alert_ids, reason]
+              properties:
+                alert_ids: { type: array, items: { type: string } }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200": { description: Alerts resolved }
+        "422": { description: Missing/invalid alert_ids or reason }
   /api/meters/{id}/balance:
     get:
       summary: Live meter balance
