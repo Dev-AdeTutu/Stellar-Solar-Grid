@@ -24,8 +24,14 @@ export const RegisterMeterSchema = z
     owner: z
       .string()
       .regex(STELLAR_ACCOUNT_REGEX, "Invalid Stellar account address format"),
+    // #1307: optional GPS location, validated and reverse-geocoded on registration
+    location_lat: z.number().min(-90).max(90).optional(),
+    location_lng: z.number().min(-180).max(180).optional(),
   })
-  .strict();
+  .strict()
+  .refine((m) => (m.location_lat === undefined) === (m.location_lng === undefined), {
+    message: "location_lat and location_lng must be provided together",
+  });
 
 export const BatchRegisterMetersSchema = z
   .object({
@@ -42,6 +48,22 @@ export const BulkMeterStatusSchema = z
       .array(MeterIdSchema)
       .min(1, "meter_ids must contain at least one entry")
       .max(100, "meter_ids cannot exceed 100 per request"),
+  })
+  .strict();
+
+/**
+ * Body for POST /api/meters/batch-deactivate (Issue #1330). There is no
+ * 40-ID request cap: the route auto-splits IDs into sub-batches of at most
+ * MAX_BATCH_SIZE (40, the contract's per-transaction cap) and submits one
+ * transaction per sub-batch. The 1,000-ID ceiling only bounds how many
+ * sequential transactions a single request can trigger (25 chunks).
+ */
+export const BatchDeactivateMetersSchema = z
+  .object({
+    meter_ids: z
+      .array(MeterIdSchema)
+      .min(1, "meter_ids must contain at least one entry")
+      .max(1000, "meter_ids cannot exceed 1000 per request"),
   })
   .strict();
 

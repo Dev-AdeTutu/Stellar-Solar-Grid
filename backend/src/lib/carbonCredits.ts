@@ -6,6 +6,8 @@
  * So 1 credit is issued per 2000 kWh generated.
  */
 
+import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
+
 export type CreditStatus = "issued" | "retired" | "listed" | "sold";
 
 export type VerificationStatus = "unverified" | "pending" | "verified" | "rejected";
@@ -31,6 +33,34 @@ export type CarbonCredit = {
   certificationRef: string | null;
   certifiedBy: string | null;
   certifiedAt: string | null;
+  /** SHA-256 hash of the canonical kWh reading an auditor co-signs (#1324). */
+  readingHash: string;
+  /** True when kwhProduced exceeds AUDIT_THRESHOLD_KWH (#1324). */
+  auditRequired: boolean;
+  auditorId: string | null;
+  auditorCoSignedAt: string | null;
+};
+
+/** Issuances above this many kWh require auditor co-signature (#1324). */
+export const AUDIT_THRESHOLD_KWH = 10_000;
+
+export type Auditor = {
+  auditorId: string;
+  /** Raw 32-byte ed25519 public key, hex encoded. */
+  publicKey: string;
+  accreditationExpiry: string;
+};
+
+export type AuditStatus = {
+  creditId: string;
+  auditRequired: boolean;
+  thresholdKwh: number;
+  kwhProduced: number;
+  readingHash: string;
+  coSigned: boolean;
+  auditorId: string | null;
+  auditorCoSignedAt: string | null;
+  status: "not_required" | "co_signed" | "pending_co_signature";
 };
 
 export type AuditEntry = {
@@ -54,6 +84,88 @@ export const KWH_PER_CREDIT = 2000; // 1 credit = 1 tonne = 2000 kWh × 0.5 kg
 
 const credits = new Map<string, CarbonCredit>();
 const listings = new Map<string, MarketListing>();
+const auditors = new Map<string, Auditor>();
+
+function decodeKeyBytes(input: string, expected: number, label: string): Buffer {
+  const value = input.trim();
+  const bytes = new RegExp(`^[0-9a-fA-F]{${expected * 2}}$`).test(value)
+    ? Buffer.from(value, "hex")
+    : Buffer.from(value, "base64");
+  if (bytes.length !== expected) {
+    throw Object.assign(new Error(`${label} must be ${expected} bytes (hex or base64)`), {
+      code: "VALIDATION_ERROR",
+    });
+  }
+  return bytes;
+}
+
+/** Register (or renew) a third-party auditor (#1324). */
+export function registerAuditor(params: {
+  auditorId: string;
+  publicKey: string;
+  accreditationExpiry: string;
+}): Auditor {
+  if (!params.auditorId) {
+    throw Object.assign(new Error("auditorId is required"), { code: "VALIDATION_ERROR" });
+  }
+  const publicKey = decodeKeyBytes(params.publicKey, 32, "publicKey").toString("hex");
+  const expiry = new Date(params.accreditationExpiry);
+  if (Number.isNaN(expiry.getTime())) {
+    throw Object.assign(new Error("accreditationExpiry must be a valid date"), {
+      code: "VALIDATION_ERROR",
+    });
+  }
+  const auditor: Auditor = {
+    auditorId: params.auditorId,
+    publicKey,
+    accreditationExpiry: expiry.toISOString(),
+  };
+  auditors.set(auditor.auditorId, auditor);
+  return { ...auditor };
+}
+
+export function getAuditor(auditorId: string): Auditor | undefined {
+  const auditor = auditors.get(auditorId);
+  return auditor ? { ...auditor } : undefined;
+}
+
+export function isAccreditedAuditor(auditorId: string, now = new Date()): boolean {
+  const auditor = auditors.get(auditorId);
+  return !!auditor && new Date(auditor.accreditationExpiry).getTime() > now.getTime();
+}
+
+/** Canonical hash of a kWh reading; auditors sign this hex string (#1324). */
+export function computeReadingHash(params: {
+  ownerId: string;
+  meterId?: string | null;
+  kwhProduced: number;
+  vintage?: string;
+}): string {
+  const canonical = [
+    params.ownerId,
+    params.meterId ?? "",
+    String(params.kwhProduced),
+    params.vintage ?? new Date().getFullYear().toString(),
+  ].join(":");
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+function verifyAuditorSignature(auditor: Auditor, readingHash: string, signature: string): boolean {
+  try {
+    const rawKey = Buffer.from(auditor.publicKey, "hex");
+    // Wrap the raw ed25519 key in an SPKI DER header for node:crypto.
+    const der = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), rawKey]);
+    const keyObject = createPublicKey({ key: der, format: "der", type: "spki" });
+    return cryptoVerify(
+      null,
+      Buffer.from(readingHash, "utf8"),
+      keyObject,
+      decodeKeyBytes(signature, 64, "auditorSignature"),
+    );
+  } catch {
+    return false;
+  }
+}
 
 let idSeq = 1;
 function nextId(prefix: string): string {
@@ -69,7 +181,36 @@ export function issueCredit(params: {
   kwhProduced: number;
   meterId?: string;
   vintage?: string;
+  /** Required when kwhProduced > AUDIT_THRESHOLD_KWH (#1324). */
+  auditorId?: string;
+  /** ed25519 signature (hex/base64) over computeReadingHash(...) hex. */
+  auditorSignature?: string;
 }): CarbonCredit {
+  const vintage = params.vintage ?? new Date().getFullYear().toString();
+  const readingHash = computeReadingHash({ ...params, vintage });
+  const auditRequired = params.kwhProduced > AUDIT_THRESHOLD_KWH;
+  let auditor: Auditor | undefined;
+  if (auditRequired) {
+    if (!params.auditorId || !params.auditorSignature) {
+      throw Object.assign(
+        new Error(
+          `Issuances above ${AUDIT_THRESHOLD_KWH} kWh require third-party auditor co-signature`,
+        ),
+        { code: "AUDIT_REQUIRED" },
+      );
+    }
+    auditor = auditors.get(params.auditorId);
+    if (!auditor || !isAccreditedAuditor(params.auditorId)) {
+      throw Object.assign(new Error("Auditor is not registered or accreditation has expired"), {
+        code: "AUDITOR_NOT_ACCREDITED",
+      });
+    }
+    if (!verifyAuditorSignature(auditor, readingHash, params.auditorSignature)) {
+      throw Object.assign(new Error("Auditor co-signature verification failed"), {
+        code: "INVALID_AUDITOR_SIGNATURE",
+      });
+    }
+  }
   const id = nextId("CC");
   const creditsIssued = calculateCredits(params.kwhProduced);
   const now = new Date().toISOString();
@@ -78,7 +219,7 @@ export function issueCredit(params: {
     ownerId: params.ownerId,
     kwhProduced: params.kwhProduced,
     creditsIssued,
-    vintage: params.vintage ?? new Date().getFullYear().toString(),
+    vintage,
     registryRef: `SSG-${id}`,
     status: "issued",
     issuedAt: now,
@@ -100,9 +241,39 @@ export function issueCredit(params: {
     certificationRef: null,
     certifiedBy: null,
     certifiedAt: null,
+    readingHash,
+    auditRequired,
+    auditorId: auditor?.auditorId ?? null,
+    auditorCoSignedAt: auditor ? now : null,
   };
+  if (auditor) {
+    credit.auditTrail.push({
+      action: "auditor_co_signed",
+      actor: auditor.auditorId,
+      timestamp: now,
+      detail: `Co-signed reading ${readingHash} above ${AUDIT_THRESHOLD_KWH} kWh threshold`,
+    });
+  }
   credits.set(id, credit);
   return credit;
+}
+
+/** Audit status for a credit (#1324): GET /api/carbon/credits/:id/audit-status. */
+export function getAuditStatus(creditId: string): AuditStatus {
+  const credit = credits.get(creditId);
+  if (!credit) throw Object.assign(new Error("Credit not found"), { code: "NOT_FOUND" });
+  const coSigned = !!credit.auditorCoSignedAt;
+  return {
+    creditId: credit.id,
+    auditRequired: credit.auditRequired,
+    thresholdKwh: AUDIT_THRESHOLD_KWH,
+    kwhProduced: credit.kwhProduced,
+    readingHash: credit.readingHash,
+    coSigned,
+    auditorId: credit.auditorId,
+    auditorCoSignedAt: credit.auditorCoSignedAt,
+    status: !credit.auditRequired ? "not_required" : coSigned ? "co_signed" : "pending_co_signature",
+  };
 }
 
 // ── Tokenization (#1043) ─────────────────────────────────────────────────────

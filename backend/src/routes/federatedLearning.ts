@@ -46,6 +46,28 @@ let globalModel: ModelWeights = {
   output: [0.9, 1.0],
 };
 
+function parseEnvFloat(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseEnvBool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
+}
+
+const DP_ENABLED = parseEnvBool('DP_ENABLED', false);
+const CLIP_NORM = parseEnvFloat('CLIP_NORM', 1.0);
+const DP_NOISE_MULTIPLIER = parseEnvFloat('DP_NOISE_MULTIPLIER', 1.0);
+const DP_BATCH_SIZE = Math.max(1, Math.floor(parseEnvFloat('batch_size', 1)));
+
 const privacyBudget: PrivacyBudget = {
   epsilon: 0.1,
   delta: 1e-5,
@@ -54,8 +76,43 @@ const privacyBudget: PrivacyBudget = {
   remainingEpsilon: 10.0,
   remainingDelta: 1e-4,
   noiseMechanism: 'gaussian',
-  clippingNorm: 1.0,
+  clippingNorm: CLIP_NORM,
 };
+
+function gaussianNoise(): number {
+  // Box-Muller transform for N(0, 1)
+  let u = 0;
+  let v = 0;
+  while (u === 0) {
+    u = Math.random();
+  }
+  while (v === 0) {
+    v = Math.random();
+  }
+  return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+}
+
+function clipLayer(layer: number[], clipNorm: number): number[] {
+  const l2 = Math.sqrt(layer.reduce((sum, value) => sum + value * value, 0));
+  if (l2 <= clipNorm || l2 === 0) {
+    return layer.slice();
+  }
+  const scale = clipNorm / l2;
+  return layer.map((value) => value * scale);
+}
+
+function applyDifferentialPrivacy(
+  weights: ModelWeights,
+  sampleCount: number
+): { weights: ModelWeights; sigma: number } {
+  const sigma = (CLIP_NORM * DP_NOISE_MULTIPLIER) / Math.max(1, sampleCount);
+  const noisy: ModelWeights = {};
+  for (const layerName of Object.keys(weights)) {
+    const clipped = clipLayer(weights[layerName], CLIP_NORM);
+    noisy[layerName] = clipped.map((value) => value + gaussianNoise() * sigma);
+  }
+  return { weights: noisy, sigma };
+}
 
 const RAW_DATA_KEYS = [
   'readings',
@@ -313,10 +370,18 @@ router.post(
       });
     }
 
+    let storedWeights: ModelWeights = req.body.weights;
+    let appliedSigma: number | undefined;
+    if (DP_ENABLED) {
+      const dpResult = applyDifferentialPrivacy(req.body.weights, req.body.sampleCount);
+      storedWeights = dpResult.weights;
+      appliedSigma = dpResult.sigma;
+    }
+
     const update: MeterUpdate = {
       meterId,
       roundId: round.id,
-      weights: req.body.weights,
+      weights: storedWeights,
       sampleCount: req.body.sampleCount,
       loss: req.body.loss,
       submittedAt: new Date().toISOString(),
@@ -338,6 +403,16 @@ router.post(
         globalModel = aggregated;
         round.status = 'completed';
         round.completedAt = new Date().toISOString();
+
+        const roundEpsilon = Array.from(round.updates.values()).reduce(
+          (sum, u) => sum + u.privacyBudgetUsed,
+          0
+        );
+        const roundDelta = privacyBudget.delta;
+        privacyBudget.remainingDelta = Math.max(0, privacyBudget.remainingDelta - roundDelta);
+        console.log(
+          `[DP] Round ${round.id} aggregation completed: epsilon=${roundEpsilon.toFixed(6)}, delta=${roundDelta}, dpEnabled=${DP_ENABLED}, clipNorm=${CLIP_NORM}, noiseMultiplier=${DP_NOISE_MULTIPLIER}, batchSize=${DP_BATCH_SIZE}, remainingEpsilon=${privacyBudget.remainingEpsilon.toFixed(6)}, remainingDelta=${privacyBudget.remainingDelta}`
+        );
       } catch (err) {
         round.status = 'failed';
       }
@@ -350,6 +425,8 @@ router.post(
       roundStatus: round.status,
       participantCount: round.participants.length,
       remainingEpsilon: privacyBudget.remainingEpsilon,
+      dpEnabled: DP_ENABLED,
+      ...(appliedSigma !== undefined ? { noiseSigma: appliedSigma } : {}),
     });
   }
 );
@@ -371,6 +448,9 @@ router.get('/privacy', (_req: Request, res: Response) => {
     remainingDelta: privacyBudget.remainingDelta,
     noiseMechanism: privacyBudget.noiseMechanism,
     clippingNorm: privacyBudget.clippingNorm,
+    dpEnabled: DP_ENABLED,
+    noiseMultiplier: DP_NOISE_MULTIPLIER,
+    batchSize: DP_BATCH_SIZE,
   });
 });
 

@@ -62,6 +62,29 @@ pub enum QuantumDataKey {
     PqcKey(Address),
     /// Legacy public key for an account.
     LegacyKey(Address),
+    /// Issue #1327: ledger sequence after which classical-only
+    /// signatures are rejected (`migration_deadline: u64`).
+    MigrationDeadline,
+    /// Issue #1327: owners that have registered a PQC key (migrated meters).
+    MigratedOwners,
+}
+
+/// Issue #1327: quantum-migration status for admin reporting.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuantumMigrationStatus {
+    /// Ledger after which classical-only signatures are rejected (0 = unset).
+    pub migration_deadline: u64,
+    /// Current ledger sequence.
+    pub current_ledger: u64,
+    /// True while classical signatures are still accepted.
+    pub transition_active: bool,
+    /// Meters/owners with a registered, non-revoked PQC key.
+    pub migrated_count: u64,
+    /// Total meters considered.
+    pub total_count: u64,
+    /// Migrated percentage in basis points (10_000 = 100%).
+    pub migrated_percentage_bps: u64,
 }
 
 /// Result of a signature verification.
@@ -84,6 +107,89 @@ pub fn get_phase(env: &Env) -> MigrationPhase {
 /// check here; callers must enforce authorization).
 pub fn set_phase(env: &Env, phase: MigrationPhase) {
     env.storage().instance().set(&QuantumDataKey::Phase, &phase);
+}
+
+/// Issue #1327: set the migration deadline ledger. Callers (contract entry
+/// points) must enforce admin authorization. A deadline of 0 clears it.
+pub fn set_migration_deadline(env: &Env, migration_deadline: u64) {
+    env.storage()
+        .instance()
+        .set(&QuantumDataKey::MigrationDeadline, &migration_deadline);
+}
+
+/// Issue #1327: read the migration deadline ledger (0 = not set).
+pub fn get_migration_deadline(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&QuantumDataKey::MigrationDeadline)
+        .unwrap_or(0)
+}
+
+/// Issue #1327: classical signatures are accepted during the transition,
+/// i.e. until the deadline ledger has passed. With no deadline set the
+/// transition is open-ended.
+pub fn transition_active_at(current_ledger: u64, migration_deadline: u64) -> bool {
+    migration_deadline == 0 || current_ledger <= migration_deadline
+}
+
+pub fn is_transition_active(env: &Env) -> bool {
+    transition_active_at(env.ledger().sequence() as u64, get_migration_deadline(env))
+}
+
+fn migrated_owners(env: &Env) -> Vec<Address> {
+    env.storage()
+        .instance()
+        .get(&QuantumDataKey::MigratedOwners)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn track_migrated_owner(env: &Env, owner: &Address) {
+    let mut owners = migrated_owners(env);
+    if !owners.iter().any(|o| &o == owner) {
+        owners.push_back(owner.clone());
+        env.storage()
+            .instance()
+            .set(&QuantumDataKey::MigratedOwners, &owners);
+    }
+}
+
+fn untrack_migrated_owner(env: &Env, owner: &Address) {
+    let owners = migrated_owners(env);
+    let mut kept: Vec<Address> = Vec::new(env);
+    for o in owners.iter() {
+        if &o != owner {
+            kept.push_back(o);
+        }
+    }
+    env.storage()
+        .instance()
+        .set(&QuantumDataKey::MigratedOwners, &kept);
+}
+
+/// Issue #1327: number of meters/owners migrated to a PQC key.
+pub fn migrated_count(env: &Env) -> u64 {
+    migrated_owners(env).len() as u64
+}
+
+/// Issue #1327: migration status incl. percentage migrated, for the admin
+/// API. `total_count` is the total meter count known to the caller; when
+/// it is 0 the migrated count is used as the denominator.
+pub fn migration_status(env: &Env, total_count: u64) -> QuantumMigrationStatus {
+    let migrated = migrated_count(env);
+    let total = if total_count == 0 { migrated } else { total_count };
+    let bps = if total == 0 {
+        0
+    } else {
+        migrated.saturating_mul(10_000) / total
+    };
+    QuantumMigrationStatus {
+        migration_deadline: get_migration_deadline(env),
+        current_ledger: env.ledger().sequence() as u64,
+        transition_active: is_transition_active(env),
+        migrated_count: migrated,
+        total_count: total,
+        migrated_percentage_bps: bps,
+    }
 }
 
 /// Register a PQC public key for `owner`.
@@ -115,6 +221,7 @@ pub fn register_pqc_key(env: &Env, owner: &Address, public_key: &Bytes) -> bool 
     env.storage()
         .persistent()
         .set(&QuantumDataKey::PqcKey(owner.clone()), &record);
+    track_migrated_owner(env, owner);
     true
 }
 
@@ -158,6 +265,7 @@ pub fn revoke_pqc_key(env: &Env, owner: &Address) -> bool {
             env.storage()
                 .persistent()
                 .set(&QuantumDataKey::PqcKey(owner.clone()), &record);
+            untrack_migrated_owner(env, owner);
             true
         }
         None => false,
@@ -251,13 +359,17 @@ pub fn verify_legacy_signature(
     challenge_bytes == expected
 }
 
-/// Verify a transaction signature honoring the current migration phase.
+/// Verify a transaction signature honoring the migration phase and the
+/// Issue #1327 migration deadline.
 ///
-/// * `LegacyOnly`: only the legacy signature is required and checked.
-/// * `DualSigning`: both legacy and PQC signatures must be present and valid.
-/// * `PqcOnly`: only the PQC signature is required and checked.
-///
-/// Returns `true` if the provided signatures satisfy the active phase.
+/// * During the transition (deadline unset or not yet passed) both
+///   classical and post-quantum signatures are accepted: either valid
+///   signature passes, and dual-signed transactions pass when both verify.
+///   A present-but-invalid PQC signature never passes on classical alone
+///   once a PQC key is registered for the owner.
+/// * After `migration_deadline`, classical-only signatures are rejected:
+///   a valid PQC signature is required.
+/// * `PqcOnly` phase always requires a valid PQC signature.
 pub fn verify_transaction(
     env: &Env,
     owner: &Address,
@@ -265,27 +377,24 @@ pub fn verify_transaction(
     legacy_signature: Option<Bytes>,
     pqc_signature: Option<Bytes>,
 ) -> bool {
-    match get_phase(env) {
-        MigrationPhase::LegacyOnly => match legacy_signature {
-            Some(sig) => verify_legacy_signature(env, owner, message, &sig),
-            None => false,
-        },
-        MigrationPhase::DualSigning => {
-            let legacy_ok = match legacy_signature {
-                Some(sig) => verify_legacy_signature(env, owner, message, &sig),
-                None => false,
-            };
-            let pqc_ok = match pqc_signature {
-                Some(sig) => verify_pqc_signature(env, owner, message, &sig),
-                None => false,
-            };
-            legacy_ok && pqc_ok
-        }
-        MigrationPhase::PqcOnly => match pqc_signature {
-            Some(sig) => verify_pqc_signature(env, owner, message, &sig),
-            None => false,
-        },
+    let legacy_ok = match &legacy_signature {
+        Some(sig) => verify_legacy_signature(env, owner, message, sig),
+        None => false,
+    };
+    let pqc_ok = match &pqc_signature {
+        Some(sig) => verify_pqc_signature(env, owner, message, sig),
+        None => false,
+    };
+    if get_phase(env) == MigrationPhase::PqcOnly || !is_transition_active(env) {
+        // After the deadline (or in PqcOnly) classical-only is rejected.
+        return pqc_ok;
     }
+    if pqc_signature.is_some() {
+        // Dual-signing: a supplied PQC signature must verify; classical
+        // may accompany it but cannot rescue an invalid PQC signature.
+        return pqc_ok;
+    }
+    legacy_ok
 }
 
 /// Verify a signature accepting *either* scheme regardless of phase.
@@ -442,4 +551,153 @@ pub fn construct_legacy_signature(env: &Env, public_key: &Bytes, message: &Bytes
     let zeros = [0u8; 32];
     sig.extend_from_array(&zeros[..padding as usize]);
     sig
+}
+// ── Compatibility API used by lib.rs entry points (Issue #1067/#1327) ──────
+use crate::ContractError;
+
+pub const MAX_PQC_SIGNATURE_LEN: u32 = PQC_SIGNATURE_LEN;
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PqcAlgorithm {
+    MlDsa65 = 1,
+    MlDsa87 = 2,
+    SlhDsaSha2_128s = 3,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PqcSignature {
+    pub algorithm: PqcAlgorithm,
+    pub signature: Bytes,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PqcVerification {
+    pub valid: bool,
+    pub algorithm: PqcAlgorithm,
+}
+
+fn store_key(env: &Env, owner: &Address, public_key: &BytesN<32>) {
+    let record = PqcKeyRecord {
+        owner: owner.clone(),
+        public_key: Bytes::from_array(env, &public_key.to_array()),
+        registered_at: env.ledger().sequence(),
+        revoked: false,
+    };
+    env.storage()
+        .persistent()
+        .set(&QuantumDataKey::PqcKey(owner.clone()), &record);
+    track_migrated_owner(env, owner);
+}
+
+pub fn register_key(
+    env: &Env,
+    owner: Address,
+    _algorithm: PqcAlgorithm,
+    public_key: BytesN<32>,
+) -> Result<(), ContractError> {
+    store_key(env, &owner, &public_key);
+    Ok(())
+}
+
+pub fn rotate_key(
+    env: &Env,
+    owner: Address,
+    _algorithm: PqcAlgorithm,
+    public_key: BytesN<32>,
+) -> Result<(), ContractError> {
+    if get_pqc_key(env, &owner).is_none() {
+        return Err(ContractError::InvalidConfiguration);
+    }
+    store_key(env, &owner, &public_key);
+    Ok(())
+}
+
+pub fn get_key(env: &Env, owner: Address) -> Result<PqcKeyRecord, ContractError> {
+    get_pqc_key(env, &owner).ok_or(ContractError::InvalidConfiguration)
+}
+
+pub fn is_migrated(env: &Env, owner: &Address) -> bool {
+    matches!(get_pqc_key(env, owner), Some(r) if !r.revoked)
+}
+
+pub fn verify_signature(
+    env: &Env,
+    owner: Address,
+    message: BytesN<32>,
+    signature: PqcSignature,
+) -> Result<PqcVerification, ContractError> {
+    let record = get_key(env, owner)?;
+    let msg = Bytes::from_array(env, &message.to_array());
+    let expected = pqc_digest(env, &record.public_key, &msg);
+    let mut challenge = [0u8; 32];
+    for i in 0..32u32 {
+        challenge[i as usize] = signature.signature.get(i).unwrap_or(0);
+    }
+    Ok(PqcVerification {
+        valid: !record.revoked
+            && signature.signature.len() <= MAX_PQC_SIGNATURE_LEN
+            && BytesN::from_array(env, &challenge) == expected,
+        algorithm: signature.algorithm,
+    })
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+
+    fn setup() -> (Env, Address, Bytes, Bytes, Bytes) {
+        let env = Env::default();
+        let owner = Address::generate(&env);
+        let legacy_key = Bytes::from_array(&env, &[7u8; 32]);
+        let mut pqc_key = Bytes::new(&env);
+        pqc_key.extend_from_array(&[9u8; 64]);
+        while pqc_key.len() < PQC_PUBLIC_KEY_LEN {
+            pqc_key.extend_from_array(&[9u8; 64]);
+        }
+        let message = Bytes::from_array(&env, b"meter-reading");
+        assert!(register_legacy_key(&env, &owner, &legacy_key));
+        assert!(register_pqc_key(&env, &owner, &pqc_key));
+        let legacy_sig = construct_legacy_signature(&env, &legacy_key, &message);
+        let pqc_sig = construct_pqc_signature(&env, &pqc_key, &message);
+        (env, owner, message, legacy_sig, pqc_sig)
+    }
+
+    #[test]
+    fn transition_accepts_classical_and_pqc() {
+        let (env, owner, message, legacy_sig, pqc_sig) = setup();
+        set_phase(&env, MigrationPhase::DualSigning);
+        set_migration_deadline(&env, 1_000);
+        env.ledger().set_sequence(500);
+        assert!(verify_transaction(&env, &owner, &message, Some(legacy_sig.clone()), None));
+        assert!(verify_transaction(&env, &owner, &message, None, Some(pqc_sig.clone())));
+        assert!(verify_transaction(&env, &owner, &message, Some(legacy_sig), Some(pqc_sig)));
+    }
+
+    #[test]
+    fn after_deadline_rejects_classical_only() {
+        let (env, owner, message, legacy_sig, pqc_sig) = setup();
+        set_phase(&env, MigrationPhase::DualSigning);
+        set_migration_deadline(&env, 1_000);
+        env.ledger().set_sequence(1_001);
+        assert!(!is_transition_active(&env));
+        assert!(!verify_transaction(&env, &owner, &message, Some(legacy_sig.clone()), None));
+        assert!(verify_transaction(&env, &owner, &message, None, Some(pqc_sig.clone())));
+        assert!(verify_transaction(&env, &owner, &message, Some(legacy_sig), Some(pqc_sig)));
+    }
+
+    #[test]
+    fn migration_status_percentage() {
+        let (env, _owner, _m, _l, _p) = setup();
+        set_migration_deadline(&env, 2_000);
+        let status = migration_status(&env, 4);
+        assert_eq!(status.migrated_count, 1);
+        assert_eq!(status.total_count, 4);
+        assert_eq!(status.migrated_percentage_bps, 2_500);
+        assert_eq!(status.migration_deadline, 2_000);
+        assert!(status.transition_active);
+    }
 }

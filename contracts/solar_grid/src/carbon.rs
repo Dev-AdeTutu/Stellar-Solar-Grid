@@ -11,8 +11,12 @@
 //! - Order book storage keys and an index-price calculation
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env,
+    Symbol, Vec,
 };
+
+/// Issuances above this many kWh require auditor co-signature (#1324).
+pub const AUDIT_THRESHOLD_KWH: i128 = 10_000;
 
 // ---------------------------------------------------------------------------
 // Storage keys
@@ -48,6 +52,16 @@ pub enum CarbonKey {
     LastPrice,
     /// Accumulated trade volume (in credits).
     Volume,
+    /// Accredited third-party auditor record (#1324).
+    Auditor(Address),
+}
+
+/// Accredited third-party auditor (#1324).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Auditor {
+    pub public_key: BytesN<32>,
+    pub accreditation_expiry: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +131,9 @@ pub enum CarbonError {
     BidInactive = 11,
     InsufficientBid = 12,
     NothingToIssue = 13,
+    AuditorNotRegistered = 14,
+    AuditorExpired = 15,
+    AuditorSignatureRequired = 16,
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +220,53 @@ impl CarbonCreditContract {
     /// `emission_factor` is grams of CO2e avoided per Wh (scaled by 1e6 to
     /// allow fractional factors). The resulting credits are denominated in
     /// grams of CO2e.
+    // -----------------------------------------------------------------------
+    // Auditor registry (#1324)
+    // -----------------------------------------------------------------------
+
+    /// Register/renew an accredited auditor (admin only).
+    pub fn register_auditor(
+        env: Env,
+        auditor: Address,
+        public_key: BytesN<32>,
+        accreditation_expiry: u64,
+    ) -> Result<(), CarbonError> {
+        let admin = Self::admin(env.clone())?;
+        admin.require_auth();
+        env.storage().persistent().set(
+            &CarbonKey::Auditor(auditor.clone()),
+            &Auditor { public_key, accreditation_expiry },
+        );
+        env.events()
+            .publish((symbol_short!("carbon"), symbol_short!("auditor")), auditor);
+        Ok(())
+    }
+
+    /// Revoke an auditor (admin only).
+    pub fn revoke_auditor(env: Env, auditor: Address) -> Result<(), CarbonError> {
+        let admin = Self::admin(env.clone())?;
+        admin.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&CarbonKey::Auditor(auditor.clone()));
+        env.events()
+            .publish((symbol_short!("carbon"), symbol_short!("audrevoke")), auditor);
+        Ok(())
+    }
+
+    /// Fetch an auditor record, if registered.
+    pub fn get_auditor(env: Env, auditor: Address) -> Option<Auditor> {
+        env.storage().persistent().get(&CarbonKey::Auditor(auditor))
+    }
+
+    /// Whether an auditor is registered and accreditation has not expired.
+    pub fn is_accredited_auditor(env: Env, auditor: Address) -> bool {
+        match Self::get_auditor(env.clone(), auditor) {
+            Some(record) => record.accreditation_expiry > env.ledger().timestamp(),
+            None => false,
+        }
+    }
+
     pub fn issue_from_generation(
         env: Env,
         issuer: Address,
@@ -210,6 +274,50 @@ impl CarbonCreditContract {
         emission_factor: i128,
     ) -> Result<i128, CarbonError> {
         issuer.require_auth();
+        if generation_wh > AUDIT_THRESHOLD_KWH * 1_000 {
+            return Err(CarbonError::AuditorSignatureRequired);
+        }
+        Self::issue_internal(env, issuer, generation_wh, emission_factor)
+    }
+
+    /// Issue above-threshold credits with auditor co-signature over the
+    /// kWh reading hash. The auditor signs the 32-byte hash offline;
+    /// the contract verifies the ed25519 signature on-chain (#1324).
+    pub fn issue_from_generation_cosigned(
+        env: Env,
+        issuer: Address,
+        generation_wh: i128,
+        emission_factor: i128,
+        auditor: Address,
+        reading_hash: BytesN<32>,
+        signature: BytesN<64>,
+    ) -> Result<i128, CarbonError> {
+        issuer.require_auth();
+        let record = Self::get_auditor(env.clone(), auditor.clone())
+            .ok_or(CarbonError::AuditorNotRegistered)?;
+        if record.accreditation_expiry <= env.ledger().timestamp() {
+            return Err(CarbonError::AuditorExpired);
+        }
+        // Traps on an invalid signature (host ed25519 verification).
+        env.crypto().ed25519_verify(
+            &record.public_key,
+            &Bytes::from_array(&env, &reading_hash.to_array()),
+            &signature,
+        );
+        let credits = Self::issue_internal(env.clone(), issuer, generation_wh, emission_factor)?;
+        env.events().publish(
+            (symbol_short!("carbon"), symbol_short!("cosign")),
+            (auditor, credits),
+        );
+        Ok(credits)
+    }
+
+    fn issue_internal(
+        env: Env,
+        issuer: Address,
+        generation_wh: i128,
+        emission_factor: i128,
+    ) -> Result<i128, CarbonError> {
 
         if !Self::is_verified(env.clone(), issuer.clone()) {
             return Err(CarbonError::NotVerified);
@@ -729,3 +837,55 @@ impl CarbonCreditContract {
 
 /// Symbol used for carbon credit events.
 pub const CARBON_SYMBOL: Symbol = symbol_short!("carbon");
+#[cfg(test)]
+mod auditor_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use soroban_sdk::testutils::{Address as _, Ledger};
+
+    fn setup() -> (Env, CarbonCreditContractClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let contract_id = env.register(CarbonCreditContract, ());
+        let client = CarbonCreditContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        client.initialize(&admin);
+        client.verify_issuer(&issuer);
+        (env, client, admin, issuer)
+    }
+
+    #[test]
+    fn above_threshold_requires_cosignature() {
+        let (_env, client, _admin, issuer) = setup();
+        // 10,001 kWh in Wh, emission factor 1.0 (scaled 1e6)
+        let result = client.try_issue_from_generation(&issuer, &10_001_000, &1_000_000);
+        assert_eq!(result, Err(Ok(CarbonError::AuditorSignatureRequired)));
+    }
+
+    #[test]
+    fn cosigned_above_threshold_issues_and_expired_auditor_rejected() {
+        let (env, client, _admin, issuer) = setup();
+        let auditor = Address::generate(&env);
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let public_key = BytesN::from_array(&env, &signing.verifying_key().to_bytes());
+        client.register_auditor(&auditor, &public_key, &2_000);
+        assert!(client.is_accredited_auditor(&auditor));
+
+        let reading_hash = BytesN::from_array(&env, &[9u8; 32]);
+        let signature = BytesN::from_array(&env, &signing.sign(&[9u8; 32]).to_bytes());
+        let credits = client.issue_from_generation_cosigned(
+            &issuer, &10_001_000, &1_000_000, &auditor, &reading_hash, &signature,
+        );
+        assert_eq!(credits, 10_001_000);
+        assert_eq!(client.balance(&issuer), 10_001_000);
+
+        env.ledger().set_timestamp(2_001);
+        assert!(!client.is_accredited_auditor(&auditor));
+        let result = client.try_issue_from_generation_cosigned(
+            &issuer, &10_001_000, &1_000_000, &auditor, &reading_hash, &signature,
+        );
+        assert_eq!(result, Err(Ok(CarbonError::AuditorExpired)));
+    }
+}

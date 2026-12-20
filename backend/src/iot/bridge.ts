@@ -11,9 +11,12 @@
 import { handleHeartbeatMessage } from "../lib/meterHealth.js";
 import { handleDeviceTelemetry } from "../lib/deviceRegistry.js";
 import { handleBatteryTelemetry } from "../lib/battery.js";
-import { handleFirmwareStatusMessage } from "../lib/firmware.js";
+import { handleFirmwareStatusMessage, handleFirmwareProgressMessage } from "../lib/firmware.js";
+import { processOperationalMessage, registeredMeter, stopMeterOperations } from "./meterOperations.js";
+import { DeviceIdSchema, SourceUsageSchema } from "./telemetrySchemas.js";
 import mqtt from "mqtt";
 import { logger } from "../lib/logger.js";
+import { RedisCache } from "../lib/redisCache.js";
 import {
   persistAndSubmitUsageEvent,
   insertSubmittedUsageEvents,
@@ -34,6 +37,7 @@ import {
   CONTRACT_ID,
 } from "../lib/stellar.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
+import { publishMeterBalanceUpdated } from "../graphql/balanceEvents.js";
 import { mqttMessages, activeMeters, paymentVolume, mqttReconnectExhausted, contractEventsProcessed } from "../lib/metrics.js";
 import { recordFrequencyReading, setFrequencyRelaySender } from "../lib/frequencyRegulation.js";
 import { verifyMeterLocation } from "../lib/geofencing.js";
@@ -43,7 +47,7 @@ import {
   isEdgeRuntimeAvailable,
   trainLocalModel,
   applyGlobalModel,
-} from "../lib/edgeRuntime.js";
+} from "./edgeRuntime.js";
 import {
   getActiveDrEvent,
   getDrEnrollment,
@@ -62,11 +66,22 @@ const LOCATION_TOPIC = "solargrid/meters/+/location";
 // Issue #1047: meters publish their actual curtailed load here during a DR event.
 const DR_CURTAILMENT_TOPIC = "solargrid/meters/+/dr/curtailment";
 const TAMPER_TOPIC = "solargrid/meters/+/tamper";
+const FIRMWARE_PROGRESS_TOPIC = "solargrid/meters/+/firmware/progress";
 const MAX_REPLAY_LEDGERS = Number(process.env.MAX_REPLAY_LEDGERS ?? 1000);
 
 // Issue #1046: how often each meter trains locally and ships its update.
 const FL_TRAIN_INTERVAL_MS = Number(process.env.FL_TRAIN_INTERVAL_MS ?? 300_000);
 let flTrainIntervalHandle: ReturnType<typeof setInterval> | null = null;
+const HEARTBEAT_TIMEOUT_MS = Math.max(1, Number(process.env.HEARTBEAT_TIMEOUT_MS ?? 30_000));
+const MAX_RESTART_RETRIES = Math.max(1, Math.trunc(Number(process.env.MAX_RESTART_RETRIES ?? 3)));
+const BRIDGE_HEARTBEAT_INTERVAL_MS = Math.max(
+  10,
+  Math.min(1_000, Math.floor(HEARTBEAT_TIMEOUT_MS / 3)),
+);
+let bridgeHeartbeatHandle: ReturnType<typeof setInterval> | null = null;
+let bridgeWatchdogHandle: ReturnType<typeof setInterval> | null = null;
+let lastBridgeHeartbeatAt: number | null = null;
+let bridgeRestartFailures = 0;
 
 /** Issue #993: remote diagnostic commands a technician can trigger. */
 export const DIAGNOSTIC_COMMANDS = ["reboot", "self_test", "check_connectivity"] as const;
@@ -352,43 +367,31 @@ const MAX_BATCH_SIZE = Math.min(
 
 // Bridge initialization guards to prevent duplicate startup
 let bridgeStarted = false;
+const BRIDGE_HEARTBEAT_KEY = `iot:bridge:last-seen:${process.pid}`;
+const configuredHeartbeatTimeout = Number(process.env.HEARTBEAT_TIMEOUT_MS ?? 30_000);
+const BRIDGE_HEARTBEAT_TIMEOUT_MS = Number.isFinite(configuredHeartbeatTimeout) ? Math.max(1_000, configuredHeartbeatTimeout) : 30_000;
+const BRIDGE_HEARTBEAT_INTERVAL_MS = Math.min(10_000, Math.max(1_000, BRIDGE_HEARTBEAT_TIMEOUT_MS / 3));
+const BRIDGE_HEARTBEAT_TTL_SECONDS = Math.max(90, Math.ceil((BRIDGE_HEARTBEAT_TIMEOUT_MS * 3) / 1_000));
+let bridgeHeartbeatHandle: ReturnType<typeof setInterval> | null = null;
+let contractEventPollHandle: ReturnType<typeof setInterval> | null = null;
 
 const FALLBACK_LOW_BALANCE_THRESHOLD = parseInt(
-  process.env.LOW_BALANCE_THRESHOLD ?? "1000000",
-); // 0.1 XLM in stroops
+  process.env.USER_LOW_BALANCE_THRESHOLD ?? process.env.LOW_BALANCE_THRESHOLD ?? "500000",
+); // 0.05 XLM in stroops
 
-// Module-scope batch state so shutdown and flush share the same buffer
-let pending: Reading[] = [];
+// Expose the MQTT-owned buffer to shutdown so restart never discards queued readings.
 let flushIntervalHandle: ReturnType<typeof setInterval> | null = null;
+let contractEventIntervalHandle: ReturnType<typeof setInterval> | null = null;
+let mqttQueueFlush: (() => Promise<void>) | null = null;
+let mqttQueueSize: () => number = () => 0;
 
 async function flush() {
-  if (pending.length === 0) return;
-  const batch = orderBatch(pending.splice(0));
-  logger.info(`Flushing batch of ${batch.length} meter update(s)`);
-  try {
-    const hash = await adminInvoke("batch_update_usage", [encodeBatch(batch)]);
-    logger.info(`Batch recorded on-chain: ${hash}`);
-    try {
-      insertSubmittedUsageEvents(
-        batch.map((b) => ({ meterId: b.meterId, units: b.units, cost: b.cost, sourceTopic: null })),
-        hash,
-      );
-    } catch (err) {
-      logger.error("Failed to persist batch usage events to local DB", { err });
-    }
-    for (const reading of batch) {
-      checkAndNotifyLowBalance(reading.meterId).catch((err) => {
-        logger.error("Low balance check failed", { meterId: reading.meterId, err });
-      });
-    }
-  } catch (err) {
-    logger.error("Batch submission error", { err });
-  }
+  if (mqttQueueFlush) await mqttQueueFlush();
 }
 
 export async function stopIoTBridge(): Promise<void> {
   stopMeterOperations();
-  const pendingCount = pending.length;
+  const pendingCount = mqttQueueSize();
   if (flushIntervalHandle !== null) {
     clearInterval(flushIntervalHandle);
     flushIntervalHandle = null;
@@ -397,13 +400,52 @@ export async function stopIoTBridge(): Promise<void> {
     clearInterval(flTrainIntervalHandle);
     flTrainIntervalHandle = null;
   }
+  if (bridgeHeartbeatHandle !== null) {
+    clearInterval(bridgeHeartbeatHandle);
+    bridgeHeartbeatHandle = null;
+  }
+  if (bridgeWatchdogHandle !== null) {
+    clearInterval(bridgeWatchdogHandle);
+    bridgeWatchdogHandle = null;
+  }
+  if (contractEventIntervalHandle !== null) {
+    clearInterval(contractEventIntervalHandle);
+    contractEventIntervalHandle = null;
+  }
   let flushed = false;
   if (pendingCount > 0) {
     await flush();
     flushed = true;
   }
+  mqttQueueFlush = null;
+  mqttQueueSize = () => 0;
+  if (bridgeHeartbeatHandle !== null) {
+    clearInterval(bridgeHeartbeatHandle);
+    bridgeHeartbeatHandle = null;
+  }
+  if (contractEventPollHandle !== null) {
+    clearInterval(contractEventPollHandle);
+    contractEventPollHandle = null;
+  }
   logger.info("IoT bridge shutting down", { pendingCount, flushed });
   mqttClient?.end(true);
+  mqttClient = null;
+  lastBridgeHeartbeatAt = null;
+  bridgeRestartFailures = 0;
+  bridgeStarted = false;
+}
+
+export async function restartIoTBridge(): Promise<void> {
+  await stopIoTBridge();
+  startIoTBridge();
+}
+
+export function isIoTBridgeStarted(): boolean {
+  return bridgeStarted;
+}
+
+export async function getIoTBridgeHeartbeatLastSeen(): Promise<number | null> {
+  return await RedisCache.get<number>(BRIDGE_HEARTBEAT_KEY);
 }
 
 // Note: shutdown is coordinated centrally in index.ts's SIGTERM/SIGINT
@@ -701,11 +743,13 @@ async function processSourceUsage(topic: string, raw: unknown): Promise<boolean>
   if (reading.energySource) energySources[reading.energySource] = reading.units;
   const event = await persistAndSubmitUsageEvent({ meterId, units: reading.units, cost: reading.cost,
     readingId: reading.readingId, energySources, sourceTopic: topic });
+  if (!event) return true; // Buffered in memory by usageEvents until SQLite is writable.
   if (event.on_chain_tx_hash) void checkAndNotifyLowBalance(meterId);
   // Durable submission worker owns retries; never enqueue this reading again for batch billing.
   return true;
 }
 
+export async function processMqttMessage(topic: string, payload: Buffer): Promise<void> {
   if (handleDiagnosticResultTopic(topic, payload)) return;
 
   const meterId = topic.split("/")[2];
@@ -766,6 +810,7 @@ async function processSourceUsage(topic: string, raw: unknown): Promise<boolean>
     cost,
     sourceTopic: topic,
   });
+  if (!event) return; // Buffered in memory by usageEvents until SQLite is writable.
 
   if (event.on_chain_tx_hash) {
     logger.info("Usage recorded on-chain", {
@@ -903,10 +948,76 @@ export function startIoTBridge() {
     return;
   }
   bridgeStarted = true;
+  lastBridgeHeartbeatAt = Date.now();
+  const heartbeat = () => { void RedisCache.set(BRIDGE_HEARTBEAT_KEY, Date.now(), BRIDGE_HEARTBEAT_TTL_SECONDS); };
+  heartbeat();
+  bridgeHeartbeatHandle = setInterval(heartbeat, BRIDGE_HEARTBEAT_INTERVAL_MS);
+  bridgeHeartbeatHandle.unref?.();
   startMqttBridge();
   startContractEventListener();
+  // Start the watchdog before its heartbeat source. If the event loop stalls,
+  // the overdue watchdog observes the stale timestamp before the pulse refreshes it.
+  bridgeWatchdogHandle = setInterval(() => checkBridgeHeartbeat(), BRIDGE_HEARTBEAT_INTERVAL_MS);
+  bridgeHeartbeatHandle = setInterval(() => recordBridgeHeartbeat(), BRIDGE_HEARTBEAT_INTERVAL_MS);
   // Issue #1046: periodically train locally and publish model updates.
   flTrainIntervalHandle = setInterval(runFederatedTrainingCycle, FL_TRAIN_INTERVAL_MS);
+}
+
+/** Refresh the in-process heartbeat; the watchdog detects delayed event-loop ticks. */
+export function recordBridgeHeartbeat(at = Date.now()): void {
+  if (bridgeStarted) lastBridgeHeartbeatAt = at;
+}
+
+/** Check bridge process liveness and restart its MQTT client when stale. */
+export function checkBridgeHeartbeat(now = Date.now()): boolean {
+  if (!bridgeStarted || lastBridgeHeartbeatAt === null) return false;
+  const ageMs = now - lastBridgeHeartbeatAt;
+  if (ageMs <= HEARTBEAT_TIMEOUT_MS) return false;
+
+  logger.error("IoT bridge heartbeat timed out; restarting MQTT bridge", {
+    event: "iot_bridge_heartbeat_timeout",
+    processId: process.pid,
+    lastSeenAt: new Date(lastBridgeHeartbeatAt).toISOString(),
+    ageMs,
+    timeoutMs: HEARTBEAT_TIMEOUT_MS,
+  });
+  try {
+    if (flushIntervalHandle !== null) {
+      clearInterval(flushIntervalHandle);
+      flushIntervalHandle = null;
+    }
+    mqttClient?.end(true);
+    startMqttBridge();
+    if (bridgeHeartbeatHandle === null) {
+      bridgeHeartbeatHandle = setInterval(() => recordBridgeHeartbeat(), BRIDGE_HEARTBEAT_INTERVAL_MS);
+    }
+    return true;
+  } catch (error) {
+    // Do not let a healthy timer pulse mask a failed restart. The independent
+    // watchdog will retry against the still-stale timestamp until recovery or
+    // the configured retry limit is reached.
+    if (bridgeHeartbeatHandle !== null) {
+      clearInterval(bridgeHeartbeatHandle);
+      bridgeHeartbeatHandle = null;
+    }
+    bridgeRestartFailures++;
+    logger.error("IoT bridge restart attempt failed", {
+      event: "iot_bridge_restart_failed",
+      processId: process.pid,
+      attempt: bridgeRestartFailures,
+      maxRetries: MAX_RESTART_RETRIES,
+      err: error,
+    });
+    if (bridgeRestartFailures >= MAX_RESTART_RETRIES) {
+      mqttReconnectExhausted.set(1);
+      logger.fatal("IoT bridge restart retries exhausted; exiting for supervisor recovery", {
+        processId: process.pid,
+        attempts: bridgeRestartFailures,
+      });
+      process.exit(1);
+    }
+    return false;
+  }
 }
 
 function startMqttBridge() {
@@ -939,8 +1050,6 @@ function startMqttBridge() {
     logger.warn({ attempt: reconnectAttempts, nextDelayMs: delay }, 'MQTT reconnecting');
   });
 
-  let pending: Reading[] = [];
-
   const flush = async () => {
     if (pending.length === 0) return;
     // Issue #731: resequence out-of-order MQTT arrivals before submission.
@@ -972,13 +1081,23 @@ function startMqttBridge() {
         } catch (err) {
           logger.error("Failed to persist batch usage events to local DB", { err });
         }
+        for (const reading of chunk) {
+          contractQuery("get_meter_balance", [StellarSdk.nativeToScVal(reading.meterId, { type: "symbol" })])
+            .then((value) => publishMeterBalanceUpdated({
+              meterId: reading.meterId,
+              balance: String(StellarSdk.scValToNative(value)),
+              updatedAt: new Date().toISOString(),
+            }))
+            .catch((err) => logger.warn("Failed to publish meter balance update", { meterId: reading.meterId, err }));
+        }
       } catch (err) {
         logger.error("Batch submission error", { err, offset, chunkSize: chunk.length });
       }
     }
   };
 
-  setInterval(flush, FLUSH_INTERVAL_MS);
+  mqttQueueFlush = flush;
+  mqttQueueSize = () => pending.length;
   // Issue #601: submit near-zero-balance meters first within the batch.
   flushIntervalHandle = setInterval(flush, FLUSH_INTERVAL_MS);
 
@@ -1005,6 +1124,8 @@ function startMqttBridge() {
 
   client.on("connect", () => {
     reconnectAttempts = 0;
+    bridgeRestartFailures = 0;
+    recordBridgeHeartbeat();
     client.options.reconnectPeriod = 1000;
     // Issue #1171: log the connected message once per connection event.
     logger.info(`IoT bridge connected to ${BROKER}`);
@@ -1023,6 +1144,7 @@ function startMqttBridge() {
     subscribeOnce(LOCATION_TOPIC, 1, "location");
     subscribeOnce(DR_CURTAILMENT_TOPIC, 1, "DR curtailment");
     subscribeOnce(TAMPER_TOPIC, 2, "tamper");
+    subscribeOnce(FIRMWARE_PROGRESS_TOPIC, 1, "firmware progress");
     // Issue #1047: (re)apply any active DR event on connect so curtailment
     // survives a bridge restart mid-event.
     void enforceActiveDrEvent().catch((err) => {
@@ -1056,7 +1178,11 @@ function startMqttBridge() {
     }
     if (segments[3] === "firmware") {
       try {
-        await handleFirmwareStatusMessage(segments[2], payload);
+        if (segments[4] === "progress") {
+          handleFirmwareProgressMessage(segments[2], payload);
+        } else {
+          await handleFirmwareStatusMessage(segments[2], payload);
+        }
       } catch (err) {
         logger.error("Firmware status handling failed", { topic, err });
       }
@@ -1134,6 +1260,8 @@ function startMqttBridge() {
         sourceTopic: topic,
       });
 
+      if (!event) return; // Buffered in memory by usageEvents until SQLite is writable.
+
       if (event.on_chain_tx_hash) {
         logger.info("Usage recorded on-chain", {
           meterId,
@@ -1180,7 +1308,9 @@ let lastProcessedLedger = saved ? Number(saved) : 0;
 
 function startContractEventListener() {
   logger.info("Contract event listener started");
-  setInterval(pollContractEvents, EVENT_POLL_INTERVAL_MS);
+  if (contractEventIntervalHandle !== null) clearInterval(contractEventIntervalHandle);
+  contractEventIntervalHandle = setInterval(pollContractEvents, EVENT_POLL_INTERVAL_MS);
+  contractEventIntervalHandle.unref?.();
 }
 
 async function pollContractEvents() {
@@ -1245,23 +1375,33 @@ export async function handleContractEvent(
 
     switch (eventKey) {
       case "solargrid:payment": {
+        // payment:received (Issue #1331): structured PaymentReceived payload
+        // { meter_id, payer, token_address, amount, plan, new_expiry, memo }.
+        // Legacy events used a positional tuple
+        // (payer, token_address, amount, plan, memo) with no new_expiry;
+        // both shapes are accepted so historical replay keeps working.
         const data = event.value;
         let amountXlm = 0;
         let planName = "Unknown";
+        let newExpiry: string | null = null;
 
         if (data) {
           try {
-            const native = StellarSdk.scValToNative(data) as any[];
-            if (Array.isArray(native) && native.length >= 4) {
-              amountXlm = Number(native[2]) / 10_000_000;
-              const planRaw = native[3];
-              if (planRaw) {
-                if (typeof planRaw === "string") {
-                  planName = planRaw;
-                } else if (typeof planRaw === "object") {
-                  planName = Object.keys(planRaw)[0] ?? "Unknown";
-                }
+            const native = StellarSdk.scValToNative(data) as any;
+            const amountRaw = Array.isArray(native) ? native[2] : native?.amount;
+            const planRaw = Array.isArray(native) ? native[3] : native?.plan;
+            if (amountRaw !== undefined && amountRaw !== null) {
+              amountXlm = Number(amountRaw) / 10_000_000;
+            }
+            if (planRaw) {
+              if (typeof planRaw === "string") {
+                planName = planRaw;
+              } else if (typeof planRaw === "object") {
+                planName = Object.keys(planRaw)[0] ?? "Unknown";
               }
+            }
+            if (!Array.isArray(native) && native?.new_expiry !== undefined) {
+              newExpiry = String(native.new_expiry);
             }
           } catch (err) {
             logger.error("Failed to parse payment event data", { err });
@@ -1273,6 +1413,7 @@ export async function handleContractEvent(
           meterId,
           amountXlm,
           plan: planName,
+          newExpiry,
         });
 
         // Increment XLM payment volume with plan label
@@ -1308,7 +1449,12 @@ export async function handleContractEvent(
       }
 
       case "solargrid:mtr_reg": {
-        const owner = String(StellarSdk.scValToNative(event.value));
+        // meter:registered (Issue #1331): structured MeterRegistered payload
+        // { meter_id, owner }; legacy events carried the bare owner address.
+        const native = StellarSdk.scValToNative(event.value) as any;
+        const owner = String(
+          native && typeof native === "object" ? native.owner ?? "" : native,
+        );
         const meterId = subject;
         logger.info("meter_registered contract event", { meterId, owner });
         contractEventsProcessed.inc({ topic: eventKey });
@@ -1427,6 +1573,40 @@ export async function handleContractEvent(
             },
           );
         }
+        break;
+      }
+
+      case "solargrid:usg_upd": {
+        // usage:updated (Issue #1331): structured UsageUpdated payload
+        // { meter_id, units_consumed, cost, remaining_balance }; legacy
+        // events used a positional (units, cost) tuple.
+        const native = StellarSdk.scValToNative(event.value) as any;
+        const unitsConsumed = Array.isArray(native) ? native[0] : native?.units_consumed;
+        const cost = Array.isArray(native) ? native[1] : native?.cost;
+        const remainingBalance = Array.isArray(native) ? null : native?.remaining_balance;
+        logger.info("usage_updated contract event", {
+          meterId: subject,
+          unitsConsumed: unitsConsumed !== undefined ? String(unitsConsumed) : null,
+          cost: cost !== undefined ? String(cost) : null,
+          remainingBalance:
+            remainingBalance !== undefined && remainingBalance !== null
+              ? String(remainingBalance)
+              : null,
+        });
+        contractEventsProcessed.inc({ topic: eventKey });
+        break;
+      }
+
+      case "solargrid:mtr_migr": {
+        // meter:migrated (Issue #1331): structured MeterMigrated payload
+        // { meter_id, from_version, to_version }.
+        const native = StellarSdk.scValToNative(event.value) as any;
+        logger.info("meter_migrated contract event", {
+          meterId: subject,
+          fromVersion: native?.from_version !== undefined ? Number(native.from_version) : null,
+          toVersion: native?.to_version !== undefined ? Number(native.to_version) : null,
+        });
+        contractEventsProcessed.inc({ topic: eventKey });
         break;
       }
 

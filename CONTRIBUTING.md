@@ -9,6 +9,7 @@ Thanks for your interest in contributing! This guide covers everything you need 
 - [Development Setup](#development-setup)
 - [HTTPS Local Development](#https-local-development)
 - [Running Tests](#running-tests)
+- [Translation Workflow](#translation-workflow)
 - [Coding Standards](#coding-standards)
 - [Security Considerations](#security-considerations)
 - [Troubleshooting](#troubleshooting)
@@ -225,6 +226,14 @@ cd backend
 npm run test          # Run test suite
 npm run test:watch    # Run tests in watch mode
 ```
+
+### Translation Workflow
+
+- Treat `frontend/src/locales/en.json` as the canonical message catalog. Add new message keys there first, then translate the same nested key in each locale catalog. Swahili is `frontend/src/locales/sw.json` and should have a translation for every English leaf key; keep any message placeholders such as `{days}`, `{error}`, or `{kwh}` exactly intact.
+- Add the locale code and its display label to the locale options in `frontend/src/components/I18nProvider.tsx`. Add its formatting locale/currency there as well when applicable. `NEXT_PUBLIC_SUPPORTED_LOCALES` in `frontend/.env.example` is a comma-separated build-time allowlist; English is always available as the fallback, and the Navbar language selector uses the configured options.
+- When adding UI text, use `useTranslations` with the catalog namespace rather than hard-coded English. Include focused rendering coverage for the translated UI, and run `npm test -- --runInBand` from `frontend`; the frontend CI workflow runs this Jest command alongside lint and build.
+
+To update the Swahili catalog, copy the key shape from English, translate the values in context, preserve interpolation tokens and markup-safe punctuation, and verify that selecting **Kiswahili** changes rendered dashboard/payment content. Missing translations currently fall back to English, but that fallback should not replace a catalog entry.
 
 ### End-to-End Testing
 

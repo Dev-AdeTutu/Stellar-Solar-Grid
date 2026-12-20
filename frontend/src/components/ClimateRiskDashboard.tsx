@@ -4,8 +4,13 @@
  * Main dashboard component for viewing climate risk assessments across the solar fleet.
  * Displays risk distribution, high-risk meters, and mitigation tracking.
  */
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import 'leaflet.markercluster';
+import 'leaflet.markercluster/dist/MarkerCluster.css';
+import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
 
 // Types
 type InsuranceTier = 'low' | 'moderate' | 'high' | 'critical';
@@ -59,6 +64,104 @@ export function ClimateRiskDashboard() {
   const [mitigationPlans, setMitigationPlans] = useState<MitigationPlan[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Map refs
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const clusterGroupRef = useRef<L.MarkerClusterGroup | null>(null);
+
+  // Risk tier severity ordering (worst last)
+  const tierSeverity: Record<InsuranceTier, number> = {
+    low: 0,
+    moderate: 1,
+    high: 2,
+    critical: 3,
+  };
+
+  const tierClusterColors: Record<InsuranceTier, string> = {
+    low: '#10b981',
+    moderate: '#f59e0b',
+    high: '#f97316',
+    critical: '#ef4444',
+  };
+
+  // Initialize Leaflet map with marker cluster group
+  useEffect(() => {
+    if (!mapContainerRef.current || mapRef.current) return;
+
+    const map = L.map(mapContainerRef.current).setView([39.8283, -98.5795], 4);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(map);
+
+    const clusterGroup = L.markerClusterGroup({
+      iconCreateFunction: (cluster: L.MarkerCluster) => {
+        const childMarkers = cluster.getAllChildMarkers();
+        let worstTier: InsuranceTier = 'low';
+        childMarkers.forEach(marker => {
+          const tier = (marker.options as { riskTier?: InsuranceTier }).riskTier;
+          if (tier && tierSeverity[tier] > tierSeverity[worstTier]) {
+            worstTier = tier;
+          }
+        });
+        const count = cluster.getChildCount();
+        const color = tierClusterColors[worstTier];
+        const size = count < 10 ? 40 : count < 100 ? 50 : 60;
+        return L.divIcon({
+          html: `<div style="background-color:${color};width:${size}px;height:${size}px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:${size / 3}px;border:3px solid rgba(255,255,255,0.8);box-shadow:0 2px 6px rgba(0,0,0,0.3);">${count}</div>`,
+          className: 'climate-risk-cluster',
+          iconSize: L.point(size, size),
+        });
+      },
+    });
+
+    clusterGroup.on('clusterclick', (event: L.MarkerClusterGroup.ClusterClickEvent) => {
+      const cluster = event.layer as L.MarkerCluster;
+      map.fitBounds(cluster.getBounds(), { padding: [40, 40] });
+    });
+
+    map.addLayer(clusterGroup);
+
+    mapRef.current = map;
+    clusterGroupRef.current = clusterGroup;
+
+    return () => {
+      map.removeLayer(clusterGroup);
+      map.remove();
+      mapRef.current = null;
+      clusterGroupRef.current = null;
+    };
+  }, []);
+
+  // Populate cluster group with meter markers whenever fleet summary changes
+  useEffect(() => {
+    const clusterGroup = clusterGroupRef.current;
+    const map = mapRef.current;
+    if (!clusterGroup || !map || !fleetSummary) return;
+
+    clusterGroup.clearLayers();
+
+    const markers = fleetSummary.highRiskMeters.map(meter => {
+      const tier: InsuranceTier =
+        meter.riskScore > 80 ? 'critical' : meter.riskScore > 60 ? 'high' : meter.riskScore > 40 ? 'moderate' : 'low';
+      const marker = L.marker([meter.location.lat, meter.location.lon], {
+        riskTier: tier,
+      } as L.MarkerOptions);
+      marker.bindPopup(
+        `<div><strong>${meter.meterId}</strong><br/>Risk Score: ${meter.riskScore.toFixed(1)}</div>`
+      );
+      marker.on('click', () => {
+        handleMeterClick(meter.meterId);
+      });
+      return marker;
+    });
+
+    clusterGroup.addLayers(markers);
+
+    if (markers.length > 0) {
+      map.fitBounds(clusterGroup.getBounds(), { padding: [40, 40] });
+    }
+  }, [fleetSummary]);
 
   // Fetch fleet summary
   useEffect(() => {
@@ -192,6 +295,16 @@ export function ClimateRiskDashboard() {
                     : 'N/A'}
                 </div>
               </div>
+            </div>
+
+            {/* Climate Risk Map */}
+            <div className="mb-6">
+              <h2 className="text-xl font-semibold mb-4">Climate Risk Map</h2>
+              <div
+                ref={mapContainerRef}
+                className="w-full rounded-lg border border-gray-200"
+                style={{ height: '400px' }}
+              />
             </div>
 
             {/* Risk Distribution Chart */}

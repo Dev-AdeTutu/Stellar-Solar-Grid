@@ -25,6 +25,48 @@ interface BatchForecastRequest {
   recent_data?: any;
 }
 
+interface CachedForecast {
+  data: any;
+  cachedAt: number;
+}
+
+// In-memory cache of last successful forecast responses, used as a fallback
+// when the upstream ML/weather provider fails (e.g. 5xx).
+const forecastCache = new Map<string, CachedForecast>();
+
+function getCacheKey(parts: any[]): string {
+  return JSON.stringify(parts);
+}
+
+function storeForecast(key: string, data: any): void {
+  forecastCache.set(key, { data, cachedAt: Date.now() });
+}
+
+function isUpstreamError(error: any): boolean {
+  if (!error) return false;
+  // Axios error with a response from the upstream provider
+  if (error.response) return true;
+  // Network/timeout errors reaching the upstream provider
+  return Boolean(error.request) || error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT';
+}
+
+function sendStaleFallback(res: Response, key: string, error: any, context: string): boolean {
+  const cached = forecastCache.get(key);
+  if (!cached) return false;
+
+  const ageSeconds = Math.max(0, Math.floor((Date.now() - cached.cachedAt) / 1000));
+  logger.warn('Serving stale cached forecast after upstream error', {
+    context,
+    error: error?.message,
+    cache_age_seconds: ageSeconds
+  });
+
+  res.set('X-Data-Stale', 'true');
+  res.set('X-Data-Cache-Age', String(ageSeconds));
+  res.json(cached.data);
+  return true;
+}
+
 /**
  * GET /api/forecast/health
  * Check ML service health
@@ -91,6 +133,8 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     
     logger.info('Generating forecast', { horizon, timestamp });
     
+    const cacheKey = getCacheKey(['forecast', horizon, timestamp ?? null]);
+    
     const response = await axios.post(
       `${ML_SERVICE_URL}/forecast`,
       {
@@ -106,12 +150,21 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       }
     );
     
+    storeForecast(cacheKey, response.data);
     res.json(response.data);
   } catch (error: any) {
     logger.error('Forecast generation failed', { 
       error: error.message,
       response: error.response?.data 
     });
+    
+    if (isUpstreamError(error)) {
+      const { horizon = 24, timestamp } = req.body || {};
+      const cacheKey = getCacheKey(['forecast', horizon, timestamp ?? null]);
+      if (sendStaleFallback(res, cacheKey, error, 'forecast')) {
+        return;
+      }
+    }
     
     if (error.response) {
       return res.status(error.response.status).json(error.response.data);
@@ -137,6 +190,8 @@ router.post('/all', async (req: Request, res: Response, next: NextFunction) => {
     
     logger.info('Generating forecasts for all horizons', { timestamp });
     
+    const cacheKey = getCacheKey(['forecast/all', timestamp ?? null]);
+    
     const response = await axios.post(
       `${ML_SERVICE_URL}/forecast/all`,
       {
@@ -151,12 +206,21 @@ router.post('/all', async (req: Request, res: Response, next: NextFunction) => {
       }
     );
     
+    storeForecast(cacheKey, response.data);
     res.json(response.data);
   } catch (error: any) {
     logger.error('All horizons forecast failed', { 
       error: error.message,
       response: error.response?.data 
     });
+    
+    if (isUpstreamError(error)) {
+      const { timestamp } = req.body || {};
+      const cacheKey = getCacheKey(['forecast/all', timestamp ?? null]);
+      if (sendStaleFallback(res, cacheKey, error, 'forecast/all')) {
+        return;
+      }
+    }
     
     if (error.response) {
       return res.status(error.response.status).json(error.response.data);
@@ -193,6 +257,8 @@ router.post('/batch', async (req: Request, res: Response, next: NextFunction) =>
       count: timestamps.length 
     });
     
+    const cacheKey = getCacheKey(['forecast/batch', horizon, timestamps]);
+    
     const response = await axios.post(
       `${ML_SERVICE_URL}/forecast/batch`,
       {
@@ -208,12 +274,21 @@ router.post('/batch', async (req: Request, res: Response, next: NextFunction) =>
       }
     );
     
+    storeForecast(cacheKey, response.data);
     res.json(response.data);
   } catch (error: any) {
     logger.error('Batch forecast failed', { 
       error: error.message,
       response: error.response?.data 
     });
+    
+    if (isUpstreamError(error)) {
+      const { horizon, timestamps } = req.body || {};
+      const cacheKey = getCacheKey(['forecast/batch', horizon, timestamps]);
+      if (sendStaleFallback(res, cacheKey, error, 'forecast/batch')) {
+        return;
+      }
+    }
     
     if (error.response) {
       return res.status(error.response.status).json(error.response.data);

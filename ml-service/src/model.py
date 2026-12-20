@@ -207,6 +207,36 @@ class LoadForecastingModel:
         
         return histories
     
+    def _prepare_prediction_sequence(
+        self,
+        recent_data: pd.DataFrame,
+        horizon: int
+    ) -> np.ndarray:
+        """
+        Validate inputs and build the scaled input sequence for a horizon.
+
+        Args:
+            recent_data: Recent data for prediction (should have sequence_length rows)
+            horizon: Prediction horizon in hours
+
+        Returns:
+            Scaled input array of shape (1, sequence_length, n_features)
+        """
+        if horizon not in self.models:
+            raise ValueError(f"No model trained for horizon {horizon}h")
+
+        if len(recent_data) < self.sequence_length:
+            raise ValueError(
+                f"Need at least {self.sequence_length} rows of recent data"
+            )
+
+        # Get last sequence_length rows
+        X = recent_data[self.feature_names].tail(self.sequence_length).values
+
+        # Scale
+        X_scaled = self.scaler_X.transform(X)
+        return X_scaled.reshape(1, self.sequence_length, self.n_features)
+
     def predict(
         self,
         recent_data: pd.DataFrame,
@@ -222,21 +252,8 @@ class LoadForecastingModel:
         Returns:
             Predicted load values (unscaled)
         """
-        if horizon not in self.models:
-            raise ValueError(f"No model trained for horizon {horizon}h")
-        
-        if len(recent_data) < self.sequence_length:
-            raise ValueError(
-                f"Need at least {self.sequence_length} rows of recent data"
-            )
-        
-        # Get last sequence_length rows
-        X = recent_data[self.feature_names].tail(self.sequence_length).values
-        
-        # Scale
-        X_scaled = self.scaler_X.transform(X)
-        X_seq = X_scaled.reshape(1, self.sequence_length, self.n_features)
-        
+        X_seq = self._prepare_prediction_sequence(recent_data, horizon)
+
         # Predict
         model = self.models[horizon]
         y_pred_scaled = model.predict(X_seq, verbose=0)
@@ -247,7 +264,67 @@ class LoadForecastingModel:
         ).flatten()
         
         return y_pred
-    
+
+    def predict_with_uncertainty(
+        self,
+        recent_data: pd.DataFrame,
+        horizon: int,
+        n_samples: int = 50,
+        quantiles: Tuple[float, ...] = (0.1, 0.5, 0.9)
+    ) -> Dict[str, np.ndarray]:
+        """
+        Make predictions with uncertainty estimates using Monte Carlo Dropout.
+
+        Runs ``n_samples`` stochastic forward passes with dropout enabled at
+        inference time (``training=True``) to approximate the predictive
+        distribution, then computes the requested quantiles per forecast step.
+
+        Args:
+            recent_data: Recent data for prediction (should have sequence_length rows)
+            horizon: Prediction horizon in hours
+            n_samples: Number of stochastic forward passes (default 50)
+            quantiles: Quantiles to compute (default p10/p50/p90)
+
+        Returns:
+            Dictionary with keys:
+              - 'point': point forecast (mean of stochastic passes)
+              - 'samples': array of shape (n_samples, horizon) of unscaled samples
+              - 'p10', 'p50', 'p90': quantile arrays (keys derived from quantiles)
+              - 'lower', 'upper': aliases for the lowest/highest quantiles
+        """
+        X_seq = self._prepare_prediction_sequence(recent_data, horizon)
+
+        model = self.models[horizon]
+
+        # Monte Carlo Dropout: keep dropout active during inference.
+        samples_scaled = []
+        for _ in range(max(int(n_samples), 1)):
+            y_pred_scaled = model(X_seq, training=True)
+            samples_scaled.append(np.asarray(y_pred_scaled).reshape(-1))
+
+        samples_scaled = np.stack(samples_scaled, axis=0)  # (n_samples, horizon)
+
+        # Unscale each sample
+        flat = samples_scaled.reshape(-1, 1)
+        samples = self.scaler_y.inverse_transform(flat).reshape(samples_scaled.shape)
+
+        point = samples.mean(axis=0)
+
+        result: Dict[str, np.ndarray] = {
+            'point': point,
+            'samples': samples,
+        }
+
+        for q in quantiles:
+            label = f"p{int(round(q * 100))}"
+            result[label] = np.quantile(samples, q, axis=0)
+
+        ordered = sorted(quantiles)
+        result['lower'] = np.quantile(samples, ordered[0], axis=0)
+        result['upper'] = np.quantile(samples, ordered[-1], axis=0)
+
+        return result
+
     def predict_all_horizons(
         self,
         recent_data: pd.DataFrame
@@ -266,6 +343,33 @@ class LoadForecastingModel:
         for horizon in self.horizons:
             predictions[horizon] = self.predict(recent_data, horizon)
         
+        return predictions
+
+    def predict_all_horizons_with_uncertainty(
+        self,
+        recent_data: pd.DataFrame,
+        n_samples: int = 50,
+        quantiles: Tuple[float, ...] = (0.1, 0.5, 0.9)
+    ) -> Dict[int, Dict[str, np.ndarray]]:
+        """
+        Make predictions with uncertainty estimates for all horizons.
+
+        Args:
+            recent_data: Recent data for prediction
+            n_samples: Number of Monte Carlo Dropout forward passes
+            quantiles: Quantiles to compute (default p10/p50/p90)
+
+        Returns:
+            Dictionary mapping horizon to the uncertainty result dictionary
+            produced by :meth:`predict_with_uncertainty`.
+        """
+        predictions: Dict[int, Dict[str, np.ndarray]] = {}
+
+        for horizon in self.horizons:
+            predictions[horizon] = self.predict_with_uncertainty(
+                recent_data, horizon, n_samples=n_samples, quantiles=quantiles
+            )
+
         return predictions
     
     def evaluate(
@@ -362,6 +466,63 @@ class LoadForecastingModel:
             self.models[horizon] = keras.models.load_model(model_path)
         
         print(f"Models loaded from {model_dir}")
+
+    @staticmethod
+    def prophet_forecast_with_uncertainty(
+        model,
+        future_df: pd.DataFrame,
+        uncertainty_samples: int = 1000,
+        quantiles: Tuple[float, ...] = (0.1, 0.5, 0.9)
+    ) -> Dict[str, np.ndarray]:
+        """
+        Generate a Prophet forecast with confidence intervals.
+
+        Uses Prophet's built-in ``uncertainty_samples`` parameter to derive
+        p10/p50/p90 quantiles alongside the point forecast.
+
+        Args:
+            model: A fitted Prophet model instance.
+            future_df: Future dataframe with a ``ds`` column (as produced by
+                ``model.make_future_dataframe``).
+            uncertainty_samples: Number of posterior samples Prophet draws.
+            quantiles: Quantiles to compute (default p10/p50/p90).
+
+        Returns:
+            Dictionary with keys:
+              - 'point': point forecast (yhat)
+              - 'p10', 'p50', 'p90': quantile arrays (keys derived from quantiles)
+              - 'lower', 'upper': aliases for the lowest/highest quantiles
+        """
+        forecast = model.predict(future_df, uncertainty_samples=uncertainty_samples)
+
+        yhat = forecast['yhat'].to_numpy(dtype=float)
+        result: Dict[str, np.ndarray] = {'point': yhat}
+
+        if 'yhat_lower' in forecast.columns and 'yhat_upper' in forecast.columns:
+            lower = forecast['yhat_lower'].to_numpy(dtype=float)
+            upper = forecast['yhat_upper'].to_numpy(dtype=float)
+        else:
+            lower = yhat
+            upper = yhat
+
+        ordered = sorted(quantiles)
+        for q in quantiles:
+            label = f"p{int(round(q * 100))}"
+            if q == ordered[0]:
+                result[label] = lower
+            elif q == ordered[-1]:
+                result[label] = upper
+            elif abs(q - 0.5) < 1e-9:
+                result[label] = yhat
+            else:
+                # Interpolate between the lower/upper bounds for intermediate
+                # quantiles not directly exposed by Prophet.
+                result[label] = lower + (upper - lower) * q
+
+        result['lower'] = lower
+        result['upper'] = upper
+
+        return result
 
     def get_weights(self, horizon: int) -> List[np.ndarray]:
         """

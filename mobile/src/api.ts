@@ -43,3 +43,23 @@ export async function loadUsage(meterId: string): Promise<UsageEvent[]> {
   );
   return result.events ?? [];
 }
+
+export type PaymentIntent = {
+  meter_id: string;
+  amount: string | number;
+  plan?: string;
+};
+
+export type PaymentResult = {
+  status?: string;
+  payment_id?: string;
+  tx_hash?: string;
+  [key: string]: unknown;
+};
+
+export async function submitPayment(intent: PaymentIntent): Promise<PaymentResult> {
+  return api<PaymentResult>("/api/payments", {
+    method: "POST",
+    body: JSON.stringify(intent),
+  });
+}

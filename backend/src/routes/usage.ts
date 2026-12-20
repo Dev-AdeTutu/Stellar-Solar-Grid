@@ -4,6 +4,7 @@ import {
   addUsageHistory,
   getUsageHistory,
 } from "../lib/usageHistory.js";
+import { incrementMeterUnitsConsumed } from "../lib/metrics.js";
 
 export const usageRouter = Router();
 
@@ -82,6 +83,8 @@ usageRouter.post(
       balance_after: Number(balanceAfterRaw),
       timestamp: finalTimestamp,
     });
+
+    incrementMeterUnitsConsumed(meterId.trim(), Number(units));
 
     return res.status(201).json(record);
   }),

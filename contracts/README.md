@@ -19,6 +19,37 @@ Each explicit transition emits the canonical `ContractPaused` or
 `contract_paused` and `contract_unpaused` events are also emitted for existing
 indexers. Automatic expiry continues to emit the legacy unpause notification.
 
+## Paginated meter listing (Issue #1325)
+
+### `get_all_meters(offset: u32, limit: u32) -> (Vec<String>, bool)` (admin only)
+
+Returns one page of registered meter IDs plus a `has_more` flag. This
+replaces the old unbounded `get_all_meters() -> Vec<Meter>`, which read
+every meter's persistent entry in a single call and would exceed Soroban
+read-entry limits once thousands of meters are registered; the paginated
+form reads only the meter-ID list. Fetch a meter's fields with
+`get_meter(meter_id)` for each ID in the page.
+
+- `offset` is the 0-based start position in the registry.
+- `limit` is the page size: `0` selects the default of 50
+  (`GET_ALL_METERS_DEFAULT_LIMIT`); values above 100 are capped at 100
+  (`GET_ALL_METERS_MAX_LIMIT`), not rejected.
+- `has_more` is `true` when another page exists after this one — including
+  when this page is exactly full but is not the last. An offset at or
+  beyond the meter count (or an empty registry) returns `([], false)`.
+- To enumerate every meter, start at `offset = 0` and advance by the
+  returned page length while `has_more` is `true`. The backend helper
+  (`backend/src/lib/allMeters.ts`) and `scripts/migrate-all.js` both page
+  at 50 this way.
+
+`get_all_meters_paginated(offset, limit) -> Vec<String>` is retained for
+existing callers with identical paging (default 50 / cap 100) but no
+`has_more` flag; new code should prefer `get_all_meters`.
+
+> **Breaking change:** callers of the old no-argument `get_all_meters()`
+> must be updated to pass `offset`/`limit` and handle the
+> `(Vec<String>, bool)` return. Deploy the upgraded contract and the
+> updated backend/script together.
 ## Event Schema
 
 The contract emits Soroban events for real-time monitoring by backend and frontend systems.
@@ -310,7 +341,7 @@ All event emissions are covered by unit tests:
 - `test_batch_deactivate_skips_nonexistent` — skips meters that don't exist
 - `test_batch_deactivate_mixed` — mix of active, inactive, and nonexistent
 - `test_batch_deactivate_empty` — empty vector returns zero counts
-- `test_batch_deactivate_too_large` — rejects batches over 50 entries
+- `batch_deactivate_caps_batch_size` — rejects batches over `MAX_BATCH_SIZE` (40) entries with `BatchTooLarge`; exactly 40 succeeds (Issue #1330 — larger lists must be chunked client-side across transactions, e.g. via the backend `POST /api/meters/batch-deactivate` route)
 - `test_batch_deactivate_emits_events` — verifies mtr_deact events
 
 ### Bulk Meter Registration (Issue #818)
@@ -601,3 +632,61 @@ Decentralized marketplace allowing solar producers to sell excess generation dir
 - **Events:**
   - `energy_listed`: `(seller, kwh_available, price_per_kwh)`
   - `energy_traded`: `(seller, buyer, kwh_traded, total_cost)`
+
+## Prepaid Bundle Packages (#965)
+
+Users can purchase prepaid energy bundles (e.g. 100 kWh at a discounted price)
+instead of only time-based plans. Implemented in `solar_grid/src/bundles.rs`.
+
+### `PlanBundle` struct
+
+| Field              | Type     | Description                                                        |
+|--------------------|----------|--------------------------------------------------------------------|
+| `id`               | `u64`    | Sequential bundle id (0-based)                                     |
+| `name`             | `String` | Human-readable bundle name                                         |
+| `kwh_amount`       | `u64`    | Energy units (kWh) included in the bundle                          |
+| `price`            | `i128`   | Bundle price in the payment token                                  |
+| `discount_percent` | `u32`    | Bulk discount applied relative to the base tariff (0..=100)        |
+| `expiry_days`      | `u64`    | Number of days after purchase before the bundle units expire       |
+| `active`           | `bool`   | Whether the bundle can still be purchased                          |
+
+### `create_bundle(name, kwh_amount, price, discount_percent, expiry_days) -> u64`
+
+Admin-only (requires the administrator's authorization). Defines a new prepaid
+bundle and returns its id. Rejects zero `kwh_amount`, non-positive `price`,
+`discount_percent > 100`, and `expiry_days == 0`.
+
+### `purchase_bundle(buyer, bundle_id)`
+
+Requires authorization from `buyer`. Transfers `price` of the configured payment
+token from `buyer` to the contract and credits `kwh_amount` bundle units to the
+buyer. Rejects unknown or inactive bundles and insufficient token balance or
+allowance. Emits `BundlePurchased`.
+
+### Bundle unit tracking and expiry
+
+Bundle units are tracked separately from the meter's regular prepaid balance:
+each purchase records a `BundleBalance` entry with the remaining `units` and an
+`expires_at` timestamp computed as `purchase_time + expiry_days * 86_400`. Usage
+consumes bundle units before the regular balance, and units whose `expires_at`
+has passed are ignored (treated as expired) on the next state check. Views:
+`get_bundle(bundle_id)`, `get_bundles(offset, limit)` (limit capped at 100),
+`get_bundle_balance(owner)`, and `get_active_bundle_units(owner)`.
+
+### Events
+
+#### BundlePurchased
+- **Topic 0:** `bndl_buy` (symbol_short)
+- **Topic 1:** `solargrid` (EVT_NS)
+- **Topic 2:** `bundle_id` (u64)
+- **Data:** `(buyer: Address, kwh_amount: u64, price: i128, expires_at: u64)`
+
+Emitted by `purchase_bundle` for every successful purchase.
+
+### Tests
+
+Bundle logic is covered by `test_create_bundle`, `test_create_bundle_rejects_invalid_input`,
+`test_purchase_bundle_credits_units`, `test_purchase_bundle_rejects_inactive_bundle`,
+`test_bundle_units_tracked_separately_from_balance`,
+`test_bundle_units_expire_after_expiry_days`, and
+`test_purchase_bundle_emits_event` (issue #965).

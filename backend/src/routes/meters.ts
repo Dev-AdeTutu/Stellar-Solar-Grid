@@ -1,4 +1,6 @@
 import { Router } from "express";
+import { touchMeterActivity } from "../lib/meterHealth.js";
+import { resolveMeterLocation, saveMeterLocation, LocationError } from "../lib/meterGeo.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { StellarService, server } from "../lib/stellar.js";
@@ -19,6 +21,7 @@ import {
   validateRequest,
   RegisterMeterSchema,
   BatchRegisterMetersSchema,
+  BatchDeactivateMetersSchema,
   BulkMeterStatusSchema,
   MeterNoteSchema,
 } from "../lib/validation.js";
@@ -36,7 +39,17 @@ import {
 import { getBatteryStats } from "../lib/batteryStats.js";
 import { getEdgeStatus } from "../lib/edgeComputing.js";
 import { getTamperHistory } from "../lib/tamperDetection.js";
+import { decodeMeterEventCursor, getMeterEvents, recordMeterEventSafely } from "../lib/meterEvents.js";
 import { filterMeters, paginateMeters, parseMeterPagination, buildMeterListPage } from "../lib/meterList.js";
+import { batchDeactivateMeters, MAX_BATCH_SIZE } from "../lib/batchDeactivate.js";
+import {
+  calculateCoOwnerBalance,
+  accruedCostShare,
+  requiredSettlementForTransfer,
+  evaluateTransferSettlement,
+  buildOwnershipTransferredEvent,
+  type OwnershipTransferredEvent,
+} from "../lib/coOwnershipBalance.js";
 
 const FALLBACK_LOW_BALANCE_THRESHOLD = Number(process.env.LOW_BALANCE_THRESHOLD ?? 1_000_000);
 
@@ -79,6 +92,12 @@ const TransferShareSchema = z.object({
   from: StellarAddressSchema,
   to: StellarAddressSchema,
   share_bps: ShareBpsSchema,
+  // Issue #1326: seller settles outstanding pro-rata balance (stroops), or
+  // the buyer explicitly assumes that debt, before the transfer completes.
+  settlement_amount_stroops: z
+    .union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)])
+    .optional(),
+  buyer_assumes_debt: z.boolean().optional(),
 });
 
 type Shareholder = { address: string; share_bps: number };
@@ -100,6 +119,63 @@ function totalAllocatedBps(shareholders: Shareholder[]): number {
   return shareholders.reduce((sum, s) => sum + s.share_bps, 0);
 }
 
+// ── Co-owner balances / debt settlement (Issue #1326) ─────────────────────
+// Process-local ledgers mirroring coOwnershipStore: amounts each address has
+// settled, debt each buyer has assumed, and emitted transfer events.
+const settledStore = new Map<string, Map<string, bigint>>();
+const assumedDebtStore = new Map<string, Map<string, bigint>>();
+const accruedBaselineStore = new Map<string, Map<string, bigint>>();
+const ownershipTransferEvents: OwnershipTransferredEvent[] = [];
+
+function ledgerAmount(store: Map<string, Map<string, bigint>>, meterId: string, address: string): bigint {
+  return store.get(meterId)?.get(address) ?? 0n;
+}
+
+function addLedgerAmount(
+  store: Map<string, Map<string, bigint>>,
+  meterId: string,
+  address: string,
+  amount: bigint,
+): void {
+  if (amount === 0n) return;
+  const byAddress = store.get(meterId) ?? new Map<string, bigint>();
+  byAddress.set(address, (byAddress.get(address) ?? 0n) + amount);
+  store.set(meterId, byAddress);
+}
+
+/** Sum of recorded usage-event costs (stroops) accumulated for a meter. */
+function accumulatedCostStroops(meterId: string): bigint {
+  let total = 0n;
+  let page = 1;
+  for (;;) {
+    const history = getUsageHistory(meterId, page, 10_000);
+    for (const event of history.events) {
+      try {
+        total += BigInt(event.cost);
+      } catch {
+        // Skip malformed legacy cost values rather than failing the balance.
+      }
+    }
+    if (!history.hasMore) return total;
+    page += 1;
+  }
+}
+
+function coOwnerBalance(meterId: string, address: string, shareBps: number) {
+  return calculateCoOwnerBalance({
+    accumulatedCostStroops: accumulatedCostStroops(meterId),
+    shareBps,
+    assumedDebtStroops: ledgerAmount(assumedDebtStore, meterId, address),
+    settledStroops: ledgerAmount(settledStore, meterId, address),
+    accruedBaselineStroops: ledgerAmount(accruedBaselineStore, meterId, address),
+  });
+}
+
+export function getOwnershipTransferEvents(meterId?: string): OwnershipTransferredEvent[] {
+  return meterId
+    ? ownershipTransferEvents.filter((event) => event.meterId === meterId)
+    : [...ownershipTransferEvents];
+}
 export function createMeterRouter(stellar: StellarService) {
   const meterRouter = Router();
 
@@ -135,29 +211,88 @@ export function createMeterRouter(stellar: StellarService) {
 
       const result = await stellar.query("get_all_meters", []);
       const allMeters = (StellarSdk.scValToNative(result) as any[]) ?? [];
-
       if (status !== undefined && status !== "online" && status !== "offline") {
         return res.status(400).json({
           error: "status must be online or offline",
           code: "VALIDATION_ERROR",
         });
       }
-      const pageResult = buildMeterListPage(allMeters, {
+      // Apply filters BEFORE computing the total count so X-Total-Count and
+      // pagination.total/pages reflect the filtered result set (Issue #1115).
+      const filteredMeters = filterMeters(allMeters, {
         owner,
         active,
         status,
         plan,
         expiresBeforeMs,
-      }, page, pageSize);
+      });
+      const total = filteredMeters.length;
+      const pageResult = paginateMeters(filteredMeters, page, pageSize);
 
-      res.setHeader("X-Total-Count", String(pageResult.total));
+      // Issue #1325: the contract's get_all_meters(offset, limit) is
+      // paginated (default page 50, cap 100) and returns meter IDs +
+      // has_more. When the caller supplies offset and/or limit, pass them
+      // straight through and hydrate only that page; filters then apply
+      // within the returned page. With neither parameter, aggregate every
+      // contract page (page size 50) so existing page/pageSize + filter
+      // behaviour over the full registry is preserved.
+      const hasOffset = req.query.offset !== undefined;
+      const hasLimit = req.query.limit !== undefined;
+      if (hasOffset || hasLimit) {
+        const offset = hasOffset ? Number(req.query.offset) : 0;
+        const limit = hasLimit ? Number(req.query.limit) : 50;
+        if (
+          !Number.isInteger(offset) || offset < 0 ||
+          !Number.isInteger(limit) || limit < 1
+        ) {
+          return res.status(400).json({
+            error: "offset must be a non-negative integer and limit a positive integer",
+            code: "VALIDATION_ERROR",
+          });
+        }
+        const idPage = await fetchMeterIdPage(stellar, offset, limit);
+        const pageMeters = await fetchMetersByIds(stellar, idPage.ids);
+        const filteredMeters = filterMeters(pageMeters, {
+          owner,
+          active,
+          status,
+          plan,
+          expiresBeforeMs,
+        });
+        res.setHeader("X-Total-Count", String(filteredMeters.length));
+        return res.json({
+          meters: filteredMeters,
+          pagination: {
+            offset: idPage.offset,
+            limit: idPage.limit,
+            has_more: idPage.hasMore,
+            total: filteredMeters.length,
+          },
+        });
+      }
+
+      const allMeters = await fetchAllMeters(stellar);
+
+      // Apply filters BEFORE computing the total count so X-Total-Count and
+      // pagination.total/pages reflect the filtered result set (Issue #1115).
+      const filteredMeters = filterMeters(allMeters, {
+        owner,
+        active,
+        status,
+        plan,
+        expiresBeforeMs,
+      });
+      const total = filteredMeters.length;
+      const pageResult = paginateMeters(filteredMeters, page, pageSize);
+      res.setHeader("X-Total-Count", String(total));
       res.json({
         meters: pageResult.meters,
         pagination: {
           page,
           pageSize,
-          total: pageResult.total,
-          pages: pageResult.pages,
+          total,
+          pages: Math.ceil(total / pageSize),
+          has_more: page * pageSize < total,
         },
       });
     }),
@@ -191,8 +326,7 @@ export function createMeterRouter(stellar: StellarService) {
       // Query on-chain meters
       let allMeters: any[] = [];
       try {
-        const result = await stellar.query("get_all_meters", []);
-        allMeters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+        allMeters = await fetchAllMeters(stellar);
       } catch {
         allMeters = [];
       }
@@ -249,8 +383,7 @@ export function createMeterRouter(stellar: StellarService) {
     requireAdminKey,
     asyncHandler(async (req, res) => {
       const format = req.query.format === "json" ? "json" : "csv";
-      const result = await stellar.query("get_all_meters", []);
-      const meters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+      const meters = await fetchAllMeters(stellar);
 
       if (format === "json") {
         res.setHeader("Content-Disposition", "attachment; filename=meters.json");
@@ -277,8 +410,7 @@ export function createMeterRouter(stellar: StellarService) {
         return res.status(400).json({ error: "Invalid hours parameter", code: "VALIDATION_ERROR" });
       }
 
-      const result = await stellar.query("get_all_meters", []);
-      const allMeters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+      const allMeters = await fetchAllMeters(stellar);
 
       // Issue #596: anchor "now" to the Stellar network's own ledger close
       // time rather than this server's wall clock, so expiry comparisons
@@ -317,8 +449,7 @@ export function createMeterRouter(stellar: StellarService) {
     "/inactive",
     requireAdminKey,
     asyncHandler(async (req, res) => {
-      const result = await stellar.query("get_all_meters", []);
-      const allMeters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+      const allMeters = await fetchAllMeters(stellar);
 
       const inactiveMeters = allMeters.filter((m: any) => !m.active);
 
@@ -784,6 +915,106 @@ export function createMeterRouter(stellar: StellarService) {
     }),
   );
 
+  /**
+   * POST /api/meters/batch-deactivate — admin deactivates many meters.
+   *
+   * Issue #1330: one `batch_deactivate_meters` contract call accepts at
+   * most MAX_BATCH_SIZE (40) IDs — larger batches exhaust the Soroban
+   * instruction budget — and a contract cannot split itself across
+   * transactions. So instead of rejecting requests over the cap, this
+   * route auto-splits the IDs into sub-batches of 40 and submits them
+   * sequentially, one transaction per sub-batch, aggregating the
+   * contract's per-meter results.
+   *
+   * Body: { meter_ids: string[] } (1-1000; see BatchDeactivateMetersSchema)
+   * Response: { total, deactivated, skipped, failed, partial_failure,
+   *             chunk_size, chunks: [{ index, meter_ids, status, hash?,
+   *             deactivated, skipped, failed, error? }],
+   *             results: [{ meter_id, success, reason }] }
+   * `skipped` = already inactive / not found (per contract summary);
+   * `failed` = meters whose chunk transaction failed — those chunks are
+   * reported explicitly and do not abort the remaining chunks.
+   * Status: 200 when every chunk submitted, 207 on partial failure,
+   * 502 when every chunk failed.
+   */
+  meterRouter.post(
+    "/batch-deactivate",
+    requireAdminKey,
+    validateRequest({ body: BatchDeactivateMetersSchema }),
+    asyncHandler(async (req, res) => {
+      const { meter_ids } = req.body as { meter_ids: string[] };
+
+      const aggregate = await batchDeactivateMeters(meter_ids, async (chunk) => {
+        // Contract takes Vec<String>; encode IDs as Soroban strings.
+        const encoded = StellarSdk.xdr.ScVal.scvVec(
+          chunk.map((id) => StellarSdk.nativeToScVal(id, { type: "string" })),
+        );
+        const { hash, returnValue } = await stellar.invokeWithResult(
+          "batch_deactivate_meters",
+          [encoded],
+        );
+        if (!returnValue) {
+          throw new Error(
+            `transaction ${hash} confirmed but returned no batch summary; ` +
+              "verify meter states before retrying this chunk",
+          );
+        }
+        const summary = StellarSdk.scValToNative(returnValue) as any;
+        return {
+          hash,
+          total: Number(summary.total),
+          deactivated: Number(summary.deactivated),
+          skipped: Number(summary.skipped),
+          results: (summary.results ?? []).map((r: any) => ({
+            meter_id: String(r.meter_id),
+            success: Boolean(r.success),
+            reason: String(r.reason),
+          })),
+        };
+      });
+
+      // Mirror the single-meter deactivate route: tell each successfully
+      // deactivated meter's relay to switch off (best-effort).
+      for (const result of aggregate.results) {
+        if (!result.success) continue;
+        const transactionHash = aggregate.chunks.find((chunk) => chunk.meter_ids.includes(result.meter_id))?.hash;
+        recordMeterEventSafely({
+          meterId: result.meter_id,
+          eventType: "deactivation",
+          dedupeKey: transactionHash ? `deactivation:${transactionHash}:${result.meter_id}` : undefined,
+          payload: { transactionHash: transactionHash ?? null, source: "admin-batch" },
+        });
+        touchMeterActivity(result.meter_id); // #1305
+        try {
+          getMqttClient().publish(
+            `solargrid/meters/${result.meter_id}/control`,
+            JSON.stringify({ cmd: "OFF", timestamp: new Date().toISOString() }),
+            { qos: 1 },
+          );
+        } catch (err) {
+          logger.error("Failed to publish MQTT deactivation message", {
+            meterId: result.meter_id,
+            err,
+          });
+        }
+      }
+
+      if (aggregate.failed > 0) {
+        logger.warn("batch-deactivate completed with failed chunks", {
+          total: aggregate.total,
+          deactivated: aggregate.deactivated,
+          skipped: aggregate.skipped,
+          failed: aggregate.failed,
+          chunkSize: MAX_BATCH_SIZE,
+        });
+      }
+
+      const status =
+        aggregate.failed === 0 ? 200 : aggregate.partial_failure ? 207 : 502;
+      res.status(status).json(aggregate);
+    }),
+  );
+
   /** POST /api/meters/:id/deactivate — admin manually deactivates a meter */
   meterRouter.post(
     "/:id/deactivate",
@@ -801,7 +1032,9 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
         StellarSdk.nativeToScVal(false, { type: "bool" }),
       ]);
-      
+      recordMeterEventSafely({ meterId, eventType: "deactivation", dedupeKey: `deactivation:${hash}`, payload: { transactionHash: hash, source: "admin" } });
+      touchMeterActivity(meterId); // #1305
+
       try {
         const mqttClient = getMqttClient();
         mqttClient.publish(
@@ -834,6 +1067,8 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
         StellarSdk.nativeToScVal(true, { type: "bool" }),
       ]);
+      recordMeterEventSafely({ meterId, eventType: "activation", dedupeKey: `activation:${hash}`, payload: { transactionHash: hash, source: "admin" } });
+      touchMeterActivity(meterId); // #1305
       res.json({ hash, meter_id: meterId, active: true });
     }),
   );
@@ -1047,90 +1282,75 @@ export function createMeterRouter(stellar: StellarService) {
     }
   });
 
-  /** GET /api/meters/:id/events — paginated on-chain events for a single meter */
-  meterRouter.get(
-    "/:id/events",
-    asyncHandler(async (req, res) => {
-      const meterId = req.params.id;
-      const page = Math.max(1, parseInt((req.query.page as string) ?? "1", 10));
-      const limit = Math.min(
-        50,
-        Math.max(1, parseInt((req.query.limit as string) ?? "20", 10)),
-      );
-      const days = Math.min(
-        90,
-        Math.max(1, parseInt((req.query.days as string) ?? "30", 10)),
-      );
+  /** GET /api/meters/:id/events — structured cursor timeline, with legacy page/days compatibility */
+  meterRouter.get("/:id/events", asyncHandler(async (req, res) => {
+    const meterId = req.params.id;
+    const legacyPagination = req.query.page !== undefined || req.query.days !== undefined;
 
-      // Check if meter exists
+    // Keep existing callers on the Soroban event response contract when they
+    // explicitly use its page/days parameters; new callers use SQLite cursors.
+    if (legacyPagination) {
+      const page = Math.max(1, parseInt((req.query.page as string) ?? "1", 10));
+      const legacyLimit = Math.min(50, Math.max(1, parseInt((req.query.limit as string) ?? "20", 10)));
+      const days = Math.min(90, Math.max(1, parseInt((req.query.days as string) ?? "30", 10)));
       try {
-        await stellar.query("get_meter", [
-          StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
-        ]);
+        await stellar.query("get_meter", [StellarSdk.nativeToScVal(meterId, { type: "symbol" })]);
       } catch {
         return res.status(404).json({ error: "Meter not found", code: "NOT_FOUND" });
       }
-
       try {
-        // Query Soroban RPC for contract events filtered by meter ID
-        const EVT_NS = StellarSdk.xdr.ScVal.scvSymbol("solargrid").toXDR("base64");
+        const namespace = StellarSdk.xdr.ScVal.scvSymbol("solargrid").toXDR("base64");
         const meterTopic = StellarSdk.nativeToScVal(meterId, { type: "symbol" }).toXDR("base64");
-
         const response = await (stellar.server as any).getEvents({
           startLedger: 1,
-          filters: [
-            {
-              type: "contract",
-              contractIds: [stellar.contractId],
-              topics: [
-                [EVT_NS],
-                [],
-                [meterTopic], // Filter by meter ID in topic[2]
-              ],
-            },
-          ],
+          filters: [{ type: "contract", contractIds: [stellar.contractId], topics: [[namespace], [], [meterTopic]] }],
           limit: 1000,
         });
-
         const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
         const events: any[] = [];
-
         for (const event of response?.events ?? []) {
           try {
             const parsed = parseContractEvent(event);
-            if (parsed && new Date(parsed.timestamp).getTime() >= cutoff) {
-              events.push(parsed);
-            }
+            if (parsed && new Date(parsed.timestamp).getTime() >= cutoff) events.push(parsed);
           } catch {
-            // skip malformed events
+            // Skip malformed legacy Soroban events.
           }
         }
-
-        // Sort by timestamp descending (newest first)
-        events.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-
+        events.sort((left, right) => new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime());
         const total = events.length;
-        const start = (page - 1) * limit;
-        const paginated = events.slice(start, start + limit);
-
+        const start = (page - 1) * legacyLimit;
         return res.json({
-          events: paginated,
-          pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+          events: events.slice(start, start + legacyLimit),
+          pagination: { page, limit: legacyLimit, total, pages: Math.ceil(total / legacyLimit) },
         });
-      } catch (err: any) {
-        if (err?.code === "RPC_ERROR" || err?.isRpcError) {
-          return res.status(502).json({
-            error: err.message ?? "RPC request failed",
-            code: "RPC_ERROR",
-          });
+      } catch (error: any) {
+        if (error?.code === "RPC_ERROR" || error?.isRpcError) {
+          return res.status(502).json({ error: error.message ?? "RPC request failed", code: "RPC_ERROR" });
         }
-        return res.status(500).json({
-          error: err.message ?? "Failed to fetch events",
-          code: "INTERNAL_ERROR",
-        });
+        return res.status(500).json({ error: error?.message ?? "Failed to fetch events", code: "INTERNAL_ERROR" });
       }
-    }),
-  );
+    }
+
+    const limit = Number(req.query.limit ?? 50);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return res.status(400).json({ error: "limit must be an integer between 1 and 100", code: "VALIDATION_ERROR" });
+    }
+    const before = req.query.before;
+    if (before !== undefined && (typeof before !== "string" || before.length > 128 || decodeMeterEventCursor(before) === null)) {
+      return res.status(400).json({ error: "before must be a valid cursor", code: "VALIDATION_ERROR" });
+    }
+    try {
+      await stellar.query("get_meter", [StellarSdk.nativeToScVal(meterId, { type: "symbol" })]);
+    } catch {
+      return res.status(404).json({ error: "Meter not found", code: "NOT_FOUND" });
+    }
+    try {
+      return res.json({ meter_id: meterId, ...getMeterEvents({ meterId, limit, before: before as string | undefined }) });
+    } catch (error) {
+      logger.error("Failed to load meter event timeline", { meterId, error });
+      return res.status(500).json({ error: "Failed to load meter events", code: "INTERNAL_ERROR" });
+    }
+  }));
 
   /** POST /api/meters/:id/set-daily-limit — admin sets daily spending limit for a meter */
   meterRouter.post(
@@ -1176,12 +1396,29 @@ export function createMeterRouter(stellar: StellarService) {
     requireAdminKey,
     validateRequest({ body: RegisterMeterSchema }),
     asyncHandler(async (req, res) => {
-      const { meter_id, owner } = req.body;
+      const { meter_id, owner, location_lat, location_lng } = req.body;
+
+      // #1307: validate + reverse-geocode before spending an on-chain transaction
+      let location;
+      if (location_lat !== undefined) {
+        try {
+          location = await resolveMeterLocation(location_lat, location_lng);
+        } catch (err) {
+          if (err instanceof LocationError) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+          }
+          throw err;
+        }
+      }
 
       const hash = await stellar.invoke("register_meter", [
         StellarSdk.nativeToScVal(meter_id, { type: "symbol" }),
         StellarSdk.nativeToScVal(owner, { type: "address" }),
       ]);
+      if (location) {
+        saveMeterLocation(meter_id, location);
+        return res.json({ hash, location: { country: location.country, region: location.region } });
+      }
       res.json({ hash });
     }),
   );
@@ -1306,6 +1543,10 @@ export function createMeterRouter(stellar: StellarService) {
 
       invalidateCache(`/api/meters/${req.params.id}`);
 
+      if (!event) {
+        return res.status(202).json({ event: null, hash: null, queued: true, buffered: true });
+      }
+
       res.json({
         event,
         hash: event.on_chain_tx_hash,
@@ -1373,6 +1614,55 @@ export function createMeterRouter(stellar: StellarService) {
     }),
   );
 
+
+  /**
+   * GET /api/meters/:id/co-owners/:address/balance — a co-owner's
+   * outstanding pro-rata balance (Issue #1326).
+   *
+   * Balance = share of accumulated usage cost + assumed debt - settled.
+   * Amounts are integer stroops returned as strings.
+   */
+  meterRouter.get(
+    "/:id/co-owners/:address/balance",
+    asyncHandler(async (req, res) => {
+      const meterId = req.params.id;
+      const address = req.params.address;
+      if (!StellarAddressSchema.safeParse(address).success) {
+        return res.status(400).json({ error: "Invalid Stellar address", code: "VALIDATION_ERROR" });
+      }
+      try {
+        await stellar.query("get_meter", [
+          StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
+        ]);
+      } catch {
+        return res.status(404).json({ error: "Meter not found", code: "NOT_FOUND" });
+      }
+
+      const shareholder = getShareholders(meterId).find((entry) => entry.address === address);
+      const assumed = ledgerAmount(assumedDebtStore, meterId, address);
+      if (!shareholder && assumed === 0n && ledgerAmount(settledStore, meterId, address) === 0n) {
+        return res.status(404).json({
+          error: "Address is not a co-owner of this meter",
+          code: "SHAREHOLDER_NOT_FOUND",
+        });
+      }
+
+      const shareBps = shareholder?.share_bps ?? 0;
+      const balance = coOwnerBalance(meterId, address, shareBps);
+      return res.json({
+        meter_id: meterId,
+        address,
+        share_bps: shareBps,
+        share_percent: shareBps / 100,
+        accumulated_cost_stroops: balance.accumulatedCostStroops.toString(),
+        accrued_cost_share_stroops: balance.accruedCostShareStroops.toString(),
+        assumed_debt_stroops: balance.assumedDebtStroops.toString(),
+        settled_stroops: balance.settledStroops.toString(),
+        outstanding_balance_stroops: balance.outstandingBalanceStroops.toString(),
+        has_outstanding_balance: balance.outstandingBalanceStroops > 0n,
+      });
+    }),
+  );
   /**
    * POST /api/meters/:id/shareholders — add a co-owner with a share (Issue #1061).
    *
@@ -1421,6 +1711,13 @@ export function createMeterRouter(stellar: StellarService) {
 
       const updated = [...shareholders, { address, share_bps }];
       coOwnershipStore.set(meterId, updated);
+      // New co-owners only accrue cost-share from acquisition onwards.
+      addLedgerAmount(
+        accruedBaselineStore,
+        meterId,
+        address,
+        accruedCostShare(accumulatedCostStroops(meterId), share_bps),
+      );
 
       const hash = await stellar.invoke("add_shareholder", [
         StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
@@ -1530,7 +1827,7 @@ export function createMeterRouter(stellar: StellarService) {
           details: parsed.error.issues,
         });
       }
-      const { from, to, share_bps } = parsed.data;
+      const { from, to, share_bps, settlement_amount_stroops, buyer_assumes_debt } = parsed.data;
 
       if (from === to) {
         return res.status(400).json({
@@ -1563,6 +1860,33 @@ export function createMeterRouter(stellar: StellarService) {
         });
       }
 
+      // Issue #1326: seller must settle their outstanding pro-rata balance
+      // (or the buyer must assume it) before the transfer completes.
+      const sellerBalance = coOwnerBalance(meterId, from, sender.share_bps);
+      const requiredSettlement = requiredSettlementForTransfer(
+        sellerBalance.outstandingBalanceStroops,
+        sender.share_bps,
+        share_bps,
+      );
+      const decision = evaluateTransferSettlement({
+        requiredSettlementStroops: requiredSettlement,
+        settlementAmountStroops:
+          settlement_amount_stroops === undefined ? undefined : BigInt(settlement_amount_stroops),
+        buyerAssumesDebt: buyer_assumes_debt,
+      });
+      if (!decision.allowed) {
+        return res.status(409).json({
+          error:
+            "Seller has an outstanding co-ownership balance that must be settled, or assumed by the buyer, before transfer",
+          code: "OUTSTANDING_BALANCE",
+          meter_id: meterId,
+          from,
+          to,
+          outstanding_balance_stroops: sellerBalance.outstandingBalanceStroops.toString(),
+          required_settlement_stroops: decision.requiredSettlementStroops.toString(),
+        });
+      }
+
       const updated = shareholders
         .map((s) => (s.address === from ? { ...s, share_bps: s.share_bps - share_bps } : s))
         .filter((s) => s.share_bps > 0);
@@ -1583,6 +1907,28 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(share_bps, { type: "u32" }),
       ]);
 
+      // Buyer accrues only from acquisition; seller's accrued history is
+      // preserved despite their reduced share.
+      const transferredAccrued = accruedCostShare(accumulatedCostStroops(meterId), share_bps);
+      addLedgerAmount(accruedBaselineStore, meterId, to, transferredAccrued);
+      addLedgerAmount(accruedBaselineStore, meterId, from, -transferredAccrued);
+      // Record settlement / debt assumption and emit OwnershipTransferred.
+      if (decision.debtAssumed) {
+        addLedgerAmount(settledStore, meterId, from, decision.settledAmountStroops);
+        addLedgerAmount(assumedDebtStore, meterId, to, decision.settledAmountStroops);
+      } else if (decision.settledAmountStroops > 0n) {
+        addLedgerAmount(settledStore, meterId, from, decision.settledAmountStroops);
+      }
+      const event = buildOwnershipTransferredEvent({
+        meterId,
+        oldOwner: from,
+        newOwner: to,
+        shareBps: share_bps,
+        settledAmountStroops: decision.settledAmountStroops,
+        debtAssumedByBuyer: decision.debtAssumed,
+      });
+      ownershipTransferEvents.push(event);
+      logger.info("OwnershipTransferred", { ...event });
       invalidateCache(`/api/meters/${meterId}`);
 
       return res.json({
@@ -1591,6 +1937,9 @@ export function createMeterRouter(stellar: StellarService) {
         from,
         to,
         share_bps,
+        settled_amount_stroops: decision.settledAmountStroops.toString(),
+        debt_assumed_by_buyer: decision.debtAssumed,
+        event,
         shareholders: updated.map((s) => ({
           address: s.address,
           share_bps: s.share_bps,

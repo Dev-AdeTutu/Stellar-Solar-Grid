@@ -189,8 +189,9 @@ export class TheftDetectionService {
     const probability = Number((riskScore / 100).toFixed(2));
 
     let alert: ProviderAlert | null = null;
-    if (scoreExceedsThreshold(riskScore, 70, true)) {
-      alert = this.triggerProviderAlert(meterId, riskScore, probability);
+    const numericRiskScore = parseNumericScore(riskScore);
+    if (numericRiskScore !== undefined && scoreExceedsThreshold(numericRiskScore, 70, true)) {
+      alert = this.triggerProviderAlert(meterId, numericRiskScore, probability);
     }
 
     const report = this.generateInvestigationReport(
@@ -214,15 +215,20 @@ export class TheftDetectionService {
   /**
    * Alert utility provider when theft probability exceeds high-risk threshold
    */
-  public triggerProviderAlert(meterId: string, riskScore: number, probability: number): ProviderAlert {
+  public triggerProviderAlert(meterId: string, riskScore: number | string, probability: number | string): ProviderAlert {
+    const numericRiskScore = parseNumericScore(riskScore);
+    const numericProbability = parseNumericScore(probability);
+    if (numericRiskScore === undefined || numericProbability === undefined) {
+      throw new Error(`Invalid numeric values for provider alert on meter ${meterId}`);
+    }
     const alert: ProviderAlert = {
       alertId: `ALT-${meterId}-${Date.now()}`,
       meterId,
-      riskScore,
-      probability,
+      riskScore: numericRiskScore,
+      probability: numericProbability,
       triggeredAt: new Date().toISOString(),
       notifiedProvider: true,
-      message: `High energy theft probability (${Math.round(probability * 100)}%) detected on meter ${meterId}. Immediate inspection advised.`,
+      message: `High energy theft probability (${Math.round(numericProbability * 100)}%) detected on meter ${meterId}. Immediate inspection advised.`,
     };
     this.alerts.push(alert);
     return alert;
@@ -233,14 +239,18 @@ export class TheftDetectionService {
    */
   public generateInvestigationReport(
     meterId: string,
-    riskScore: number,
+    riskScore: number | string,
     anomalies: TheftAnomaly[],
-    estimatedRevenueLossKwh: number
+    estimatedRevenueLossKwh: number | string
   ): InvestigationReport {
+    const numericRiskScore = parseNumericScore(riskScore);
+    const numericLoss = parseNumericScore(estimatedRevenueLossKwh);
     const classification =
-      riskScore >= 70
+      numericRiskScore === undefined
+        ? 'NORMAL'
+        : numericRiskScore >= 70
         ? 'HIGH_THEFT_PROBABILITY'
-        : riskScore >= 35
+        : numericRiskScore >= 35
         ? 'SUSPICIOUS'
         : 'NORMAL';
 
@@ -259,9 +269,9 @@ export class TheftDetectionService {
       reportId: `INV-${meterId}-${Date.now()}`,
       meterId,
       generatedAt: new Date().toISOString(),
-      riskScore,
+      riskScore: numericRiskScore ?? 0,
       classification,
-      estimatedRevenueLossKwh,
+      estimatedRevenueLossKwh: numericLoss ?? 0,
       anomalies,
       recommendedActions,
     };
@@ -269,6 +279,14 @@ export class TheftDetectionService {
 
   public getAlerts(): ProviderAlert[] {
     return this.alerts;
+  }
+
+  /**
+   * Compare an externally sourced (e.g. Redis string) anomaly score against a
+   * numeric threshold, parsing and validating both sides first.
+   */
+  public isScoreAboveThreshold(score: unknown, threshold: unknown, inclusive = false): boolean {
+    return scoreExceedsThreshold(score, threshold, inclusive);
   }
 }
 

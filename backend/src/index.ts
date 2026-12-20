@@ -1,6 +1,9 @@
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { parse, specifiedRules, validate } from "graphql";
+import { WebSocketServer } from "ws";
+import { useServer } from "graphql-ws/use/ws";
 import { createRequire } from "module";
 import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
@@ -17,14 +20,13 @@ import * as OpenApiValidator from "express-openapi-validator";
 import { stellarService, server, NETWORK_PASSPHRASE } from "./lib/stellar.js";
 import { createMeterRouter } from "./routes/meters.js";
 import { paymentsRouter } from "./routes/payments.js";
-import { receiptsRouter } from "./routes/receipts.js";
+import { invoiceRouter, receiptsRouter } from "./routes/receipts.js";
 import { certificatesRouter } from "./routes/certificates.js";
 import { createMeterQrRouter } from "./routes/meterQr.js";
 import { webhookRouter } from "./routes/webhooks.js";
 import { complianceRouter, complianceMonitor } from "./routes/compliance.js";
 import { benchmarkingRouter } from "./routes/benchmarking.js";
 import { educationRouter } from "./routes/education.js";
-import { startIoTBridge } from "./iot/bridge.js";
 import { auditRouter } from "./routes/audit.js";
 import { socialRouter } from "./routes/social.js";
 import { startLeaderboardScheduler } from "./lib/social.js";
@@ -38,11 +40,11 @@ import { locationalPricingRouter } from "./routes/locationalPricing.js";
 import { startLocationalPricing } from "./lib/locationalPricing.js";
 import { anonymousAuthRouter } from "./routes/anonymousAuth.js";
 import { marketTradeAnalyticsRouter } from "./routes/marketTradeAnalytics.js";
-import { startIoTBridge } from "./iot/bridge.js";
 import { statsRouter } from "./routes/stats.js";
 import { collaboratorRouter } from "./routes/collaborators.js";
 import { allowlistRouter } from "./routes/allowlist.js";
 import { adminLoginRouter } from "./routes/adminLogin.js";
+import { adminKeysRouter } from "./routes/adminKeys.js";
 import { metricsRouter } from "./routes/metrics.js";
 import { providerRouter } from "./routes/provider.js";
 import { smsConfigRouter } from "./routes/smsConfig.js";
@@ -54,16 +56,20 @@ import { orderBookRouter, attachOrderBookWebSocket } from "./routes/orderBook.js
 import { pushSubscriptionsRouter } from "./routes/pushSubscriptions.js";
 import { solarRouter } from "./routes/solar.js";
 import { weatherRouter } from "./routes/weather.js";
+import { demandResponseBaselineHistoryRouter } from "./routes/demandResponseBaselineHistory.js";
 import { usageEventsRouter } from "./routes/usageEvents.js";
 import { analyticsRouter } from "./routes/analytics.js";
 import { createMarketAnalyticsRouter } from "./routes/marketAnalytics.js";
 import { insightsRouter } from "./routes/insights.js";
-import { graphqlRouter } from "./routes/graphql.js";
+import { graphqlRouter, attachGraphQLWebSocket } from "./routes/graphql.js";
 import { usageRouter } from "./routes/usage.js";
 import { meterMapRouter } from "./routes/meterMap.js";
 import { delegatesRouter } from "./routes/delegates.js";
 import { apiKeysRouter } from "./routes/apiKeys.js";
 import { meterHealthRouter } from "./routes/meterHealth.js";
+import { twinDiffRouter } from "./routes/twinDiff.js";
+import { startTwinDivergenceMonitor } from "./lib/twinDiff.js";
+import { adminMeterOpsRouter } from "./routes/adminMeterOps.js";
 import { emergencyContactsRouter } from "./routes/emergencyContacts.js";
 import { supportTicketsRouter } from "./routes/supportTickets.js";
 import { creditScoreRouter } from "./routes/creditScore.js";
@@ -74,6 +80,7 @@ import { competitionsRouter } from "./routes/competitions.js";
 import { challengesRouter, startChallengeScheduler } from "./routes/challenges.js";
 import { createDisasterRecoveryRouter } from "./routes/disasterRecovery.js";
 import { communitiesRouter } from "./routes/communities.js";
+import { createGovernanceRouter } from "./routes/governance.js";
 import { smartHomeRouter } from "./routes/smartHome.js";
 import { voiceAssistantRouter } from "./routes/voiceAssistant.js";
 import { startVoiceTokenPruner, stopVoiceTokenPruner } from "./lib/voiceAssistant.js";
@@ -91,6 +98,7 @@ import { chatbotRouter } from "./routes/chatbot.js";
 import { complianceReportsRouter } from "./routes/complianceReports.js";
 import { portfolioRouter } from "./routes/portfolio.js";
 import { vppRouter } from "./routes/vpp.js";
+import { startVppCapacityRefresh } from "./lib/vpp.js";
 import { gridServicesRouter } from "./routes/gridServices.js";
 import { setRelaySender, startSmartHomeScheduler } from "./lib/smartHome.js";
 import { startHealthMonitor } from "./lib/meterHealth.js";
@@ -132,6 +140,8 @@ import { p2pTradingRouter } from "./routes/p2pTrading.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
 import { adminAlertsRouter } from "./routes/adminAlerts.js";
 import { paymentHistoryRouter } from "./routes/paymentHistory.js";
+import { adminHealthReportsRouter } from "./routes/adminHealthReports.js";
+import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";
 import { startPricingScheduler } from "./lib/dynamicPricing.js";
 // Issue #696: Import idempotency cleanup for graceful shutdown
 import { _stopEvictionTimer } from "./middleware/idempotency.js";
@@ -141,18 +151,24 @@ import { startTheftMonitor } from "./lib/theftDetection.js";
 import { workOrdersRouter } from "./routes/workOrders.js";
 import { surveysRouter } from "./routes/surveys.js";
 import { lifespanRouter } from "./routes/lifespan.js";
+import { meterLifespanReportRouter } from "./routes/meterLifespanReport.js";
 import { capacityPlanningRouter } from "./routes/capacityPlanning.js";
 import { storageOptimizationRouter } from "./routes/storageOptimization.js";
 import { impactRouter } from "./routes/impact.js";
 import { rateLimitTiersRouter } from "./routes/rateLimitTiers.js";
 import { tieredRateLimiter } from "./middleware/tieredRateLimit.js";
 import { shadowsRouter } from "./routes/shadows.js";
+import { meterFirmwareRouter } from "./routes/meterFirmware.js";
+import { adminBulkRegisterRouter } from "./routes/adminBulkRegister.js";
 import { forecastDashboardRouter } from "./routes/forecastDashboard.js";
 // #1046: federated learning coordinator
 import { federatedRouter } from "./routes/federated.js";
 import { startFederatedCoordinator, stopFederatedCoordinator } from "./lib/federatedLearning.js";
 // Climate risk assessment
 import { climateRiskRouter } from "./routes/climateRisk.js";
+import { lakeRouter, adminLakeRouter } from "./routes/lake.js";
+import { adminAuditRouter } from "./routes/adminAudit.js";
+import { quantumMigrationRouter } from "./routes/quantumMigration.js";
 
 // â”€â”€ Rate-limit config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Closes #539: all env-var parsing lives in config/rateLimits.ts; this file
@@ -222,6 +238,8 @@ app.use("/api/compliance", complianceRouter);
 app.use("/api/benchmarking", benchmarkingRouter);
 app.use("/api/education", educationRouter);
 app.use("/api/meters", paymentHistoryRouter);
+app.use("/api/meters", invoiceRouter);
+app.use("/api/receipts", receiptsRouter);
 app.use("/api/meters", createMeterRouter(stellarService));
 app.use("/api/payments", paymentsRouter);
 app.use("/api/webhooks", webhookRouter);
@@ -243,9 +261,19 @@ function isOutdated(version: string): boolean {
 }
 
 app.use("/api/admin", writeLimiter, adminLoginRouter);
+app.use("/api/admin", adminLakeRouter);
+app.use("/api/admin", adminAuditRouter);
+// #1327: quantum-migration status for existing meters
+app.use("/api/admin", quantumMigrationRouter(stellarService));
+app.use("/api/admin", writeLimiter, adminKeysRouter);
 app.use("/api/meters/map", meterMapRouter);
 app.use("/api/keys", writeLimiter, apiKeysRouter);
 app.use("/api/meters", meterHealthRouter);
+// #1309: digital twin diff (GET /api/meters/:id/twin/diff) and 15-minute divergence check
+app.use("/api/meters", twinDiffRouter);
+startTwinDivergenceMonitor();
+// #1308 / #1310: admin tamper history, MQTT rate-limit stats
+app.use("/api/admin/meters", adminMeterOpsRouter);
 app.use("/api/users/emergency-contacts", emergencyContactsRouter);
 app.use("/api/users", writeLimiter, creditScoreRouter);
 app.use("/api/meters", predictionRouter);
@@ -256,6 +284,8 @@ app.use("/api/meters", createApplianceRouter());
 startHealthMonitor();
 // #998: meter lifespan & depreciation tracking
 app.use("/api/meters", meterDepreciationRouter);
+// #1312: downloadable branded meter lifespan report
+app.use("/api/meters", meterLifespanReportRouter);
 startDepreciationMonitor();
 // #1055: meter configuration backup & restore
 app.use("/api/meter-config", writeLimiter, meterConfigRouter);
@@ -287,6 +317,7 @@ app.use("/api/email-notifications", emailNotificationsRouter);
 app.use("/api/solar", solarRouter);
 app.use("/api/weather", weatherRouter);
 app.use("/api/usage-events", usageEventsRouter);
+app.use("/api/demand-response", demandResponseBaselineHistoryRouter);
 app.use("/api/usage", usageRouter);
 app.use("/api/analytics/market", createMarketAnalyticsRouter(initUsageEventStore));
 app.use("/api/analytics", analyticsRouter);
@@ -303,8 +334,12 @@ app.use("/api/competitions", competitionsRouter);
 app.use("/api/challenges", challengesRouter);
 startChallengeScheduler();
 // #1060: disaster recovery automation
-app.use("/api/dr", createDisasterRecoveryRouter());
+const disasterRecoveryRouter = createDisasterRecoveryRouter();
+app.use("/api/dr", disasterRecoveryRouter);
+app.use("/api/disaster-recovery", disasterRecoveryRouter);
 app.use("/api/communities", communitiesRouter);
+// #1329: DAO treasury multi-sig signers + pending approvals
+app.use("/api/governance", readLimiter, createGovernanceRouter());
 // #968: Customer support ticketing
 app.use("/api/tickets", writeLimiter, supportTicketsRouter);
 app.use("/api/smart-home", smartHomeRouter);
@@ -325,6 +360,10 @@ app.use("/api/impact", impactRouter);
 app.use("/api/rate-limits", rateLimitTiersRouter);
 // #1081: meter device shadows (desired vs reported state)
 app.use("/api/shadows", tieredRateLimiter, shadowsRouter);
+// #1304: OTA firmware progress (GET /api/meters/:id/firmware/status)
+app.use("/api/meters", meterFirmwareRouter);
+// #1306: CSV / QR bulk meter registration
+app.use("/api/admin/meters", writeLimiter, adminBulkRegisterRouter);
 // #1082: 7-day energy forecasting dashboard
 app.use("/api/forecast-dashboard", tieredRateLimiter, forecastDashboardRouter);
 // #1046: federated learning (local training + privacy-preserving aggregation)
@@ -357,6 +396,7 @@ app.use("/api/orderbook", orderBookRouter);
 // #999: P2P energy trading market analytics
 app.use("/api/market/analytics", marketTradeAnalyticsRouter);
 // #880: admin dashboard
+app.use("/api/admin", writeLimiter, adminHealthReportsRouter);
 app.use("/api/admin/dashboard", adminDashboardRouter);
 app.use("/api/admin/alerts", adminAlertsRouter);
 // #941: grid resilience scoring
@@ -447,12 +487,40 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok' });
 });
 
-app.listen(PORT, () => {
-  startDataLakeWorker(initUsageEventStore());
-const httpServer = app.listen(PORT, () => {
+const httpServer = createServer(app);
+startDataLakeWorker(initUsageEventStore());
+startVppCapacityRefresh();
+attachTradingWebSocket(httpServer);
+attachOrderBookWebSocket(httpServer);
+attachWidgetLiveUpdates(httpServer);
+
+const graphQLWsServer = new WebSocketServer({ server: httpServer, path: "/api/graphql" });
+useServer(
+  {
+    schema,
+    onSubscribe: (_ctx, message) => {
+      const { query, variables, operationName } = message.payload;
+      if (!query) throw new Error("GraphQL query is required");
+      const document = parse(query);
+      const errors = validate(schema, document, specifiedRules);
+      if (errors.length) return errors;
+      return {
+        schema,
+        document,
+        rootValue,
+        contextValue: createContext(),
+        variableValues: variables,
+        operationName,
+      };
+    },
+  },
+  graphQLWsServer,
+);
+
+httpServer.listen(PORT, () => {
   logger.info({ port: PORT, network: process.env.STELLAR_NETWORK ?? "testnet" }, "SolarGrid backend started");
-  initUsageEventStore();
   startUsageEventRetryWorker();
+  startWeeklyHealthDigestScheduler();
   logger.info("SolarGrid backend listening", { port: PORT });
   startLimitWatcher(stellarService);
   startScheduleExecutor(stellarService);
@@ -461,13 +529,11 @@ const httpServer = app.listen(PORT, () => {
   } catch (err) {
     logger.error("Failed to start IoT bridge", { err });
   }
-  // Start IoT self-healing system for automated failure recovery
   try {
     startSelfHealing();
   } catch (err) {
     logger.error("Failed to start self-healing system", { err });
   }
-  // #993: listen for diagnostic results reported by meters over MQTT
   try {
     startDiagnosticResultListener();
   } catch (err) {
@@ -477,6 +543,7 @@ const httpServer = app.listen(PORT, () => {
 attachTradingWebSocket(httpServer);
 attachOrderBookWebSocket(httpServer);
 attachWidgetLiveUpdates(httpServer);
+attachGraphQLWebSocket(httpServer);
 
 httpServer.listen(PORT, () => {
   console.log(`Backend listening on port ${PORT}`);
@@ -528,4 +595,3 @@ app.use("/api/nudges", nudgesRouter);
 // #1068: Energy Commons Management
 import { commonsRouter } from "./routes/commons.js";
 app.use("/api/commons", writeLimiter, commonsRouter);
-

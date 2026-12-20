@@ -19,7 +19,8 @@
     "test:rate-limit-spoof": "tsx tests/rate-limit-spoof.test.ts",
     "test:integration": "vitest run --config vitest.config.ts",
     "test:voice": "vitest run tests/voice-assistant.integration.test.ts",
-    "docs:graphql": "tsx scripts/generate-graphql-docs.ts"
+    "docs:graphql": "tsx scripts/generate-graphql-docs.ts",
+    "docs:preview": "npx @redocly/cli preview-docs openapi.yaml"
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.1",
@@ -48,6 +49,7 @@
     "helmet": "^8.2.0",
     "ioredis": "^6.0.0",
     "jsonwebtoken": "^9.0.2",
+    "jspdf": "^4.2.1",
     "mqtt": "^5.7.0",
     "opossum": "^10.0.0",
     "pino": "^10.3.1",

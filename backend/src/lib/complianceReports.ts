@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { stellarService } from "./stellar.js";
+import { fetchAllMeters } from "./allMeters.js";
 export type ComplianceFramework = "GSE" | "I-REC" | "EU-RED" | "FERC";
 export type ComplianceReport = { framework: ComplianceFramework; period: { from: string; to: string }; generatedAt: string; customerCount: number; energyDistributedMwh: number; revenueXlm: number; subsidiesXlm: number; signature: string; signatureAlgorithm: "SHA-256"; sandbox: boolean };
 function isSandboxMode(): boolean { return process.env.SANDBOX_MODE === "true" || process.env.SANDBOX_MODE === "1"; }
@@ -13,7 +14,7 @@ export async function generateComplianceReport(framework: ComplianceFramework, p
     meters = syntheticMeters();
     revenueXlm = meters.reduce((sum, meter) => sum + Number(meter?.units_used ?? 0), 0) / 1000;
   } else {
-    try { meters = (StellarSdk.scValToNative(await stellarService.query("get_all_meters", [])) as any[]) ?? []; } catch { meters = []; }
+    try { meters = await fetchAllMeters(stellarService); } catch { meters = []; }
     try { const admin = process.env.ADMIN_ADDRESS; if (admin) revenueXlm = Number(StellarSdk.scValToNative(await stellarService.query("get_provider_revenue", [StellarSdk.nativeToScVal(admin, { type: "address" })]))) / 10_000_000; } catch { revenueXlm = 0; }
   }
   const energyDistributedMwh = meters.reduce((sum, meter) => sum + Number(meter?.units_used ?? 0), 0) / 1000;

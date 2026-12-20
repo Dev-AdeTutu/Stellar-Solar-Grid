@@ -1,5 +1,6 @@
 import mqtt, { MqttClient } from 'mqtt';
 import { logger } from '../lib/logger.js';
+import { checkMeterMessage, meterIdFromInboundTopic, rateLimitPerMeter } from '../lib/mqttRateLimit.js';
 
 const BROKER = process.env.MQTT_BROKER ?? 'mqtt://localhost:1883';
 
@@ -282,6 +283,31 @@ export function getMqttClient(): MqttClient {
     // readings; both must still refresh last_seen and be tagged with their
     // direction so the bridge can route export readings to credit tracking.
     client.on('message', (topic, payload) => {
+      // Issue #1310: per-meter rate limit. Drop floods before any other work and
+      // alert on the meter's alerts topic once per violating window.
+      const limitedMeterId = meterIdFromInboundTopic(topic);
+      if (limitedMeterId) {
+        const rate = checkMeterMessage(limitedMeterId);
+        if (rate.decision !== 'allow') {
+          if (rate.newViolationWindow) {
+            client?.publish(
+              `solargrid/meters/${limitedMeterId}/alerts`,
+              JSON.stringify({
+                type: rate.justSuspended ? 'mqtt_channel_suspended' : 'mqtt_rate_limit_exceeded',
+                meterId: limitedMeterId,
+                limitPerMinute: rateLimitPerMeter(),
+                timestamp: Date.now(),
+              }),
+              { qos: 1 },
+            );
+            logger.warn('MQTT rate limit exceeded; dropping messages', {
+              meterId: limitedMeterId,
+              suspended: rate.justSuspended,
+            });
+          }
+          return;
+        }
+      }
       // Issue #1042: forward inbound messages to threat detection.
       emitThreatEvent({
         kind: 'message',

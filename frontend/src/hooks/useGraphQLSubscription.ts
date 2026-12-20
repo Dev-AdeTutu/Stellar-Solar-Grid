@@ -16,9 +16,9 @@ export function useGraphQLSubscription<T>(
     let stopped = false;
     let socket: WebSocket | null = null;
     let attempts = 0;
-    const poll = window.setInterval(async () => {
+    const poll = intervalMs > 0 ? window.setInterval(async () => {
       if (!connected) setData(await fallback());
-    }, intervalMs);
+    }, intervalMs) : null;
 
     const connect = () => {
       if (stopped) return;
@@ -46,7 +46,7 @@ export function useGraphQLSubscription<T>(
     return () => {
       stopped = true;
       if (retry.current) window.clearTimeout(retry.current);
-      window.clearInterval(poll);
+      if (poll !== null) window.clearInterval(poll);
       socket?.close();
     };
   }, [query, JSON.stringify(variables), fallback, intervalMs]);

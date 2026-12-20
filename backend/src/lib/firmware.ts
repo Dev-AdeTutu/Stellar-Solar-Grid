@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { registerDatabase } from './database';
+import { recordMeterEventSafely } from './meterEvents.js';
 
 export type FirmwareUpdateStatus =
   | 'pending'
@@ -329,6 +330,7 @@ export function recordUpdateStatus(
        WHERE id = ?`,
     )
     .run(status, startedAt, completedAt, error ?? null, existing.id);
+  recordMeterEventSafely({ meterId, eventType: "firmware_update", dedupeKey: `firmware:${existing.id}:${status}`, payload: { updateId: existing.id, firmwareVersionId: existing.firmware_version_id, status, error: error ?? null } });
 
   return {
     ...existing,
@@ -362,6 +364,7 @@ export function rollbackUpdate(meterId: string): FirmwareUpdate | null {
        WHERE id = ?`,
     )
     .run(now, existing.id);
+  recordMeterEventSafely({ meterId, eventType: "firmware_update", dedupeKey: `firmware:${existing.id}:rolled_back`, payload: { updateId: existing.id, firmwareVersionId: existing.firmware_version_id, status: "rolled_back" } });
 
   return {
     ...existing,
@@ -420,4 +423,73 @@ export function handleFirmwareStatusMessage(
 
 export function resetFirmwareDatabase(): void {
   db = null;
+}
+// ── OTA progress (#1304) ────────────────────────────────────────────────────
+
+export interface FirmwareProgress {
+  percent: number;
+  stage: string;
+  error: string | null;
+  updated_at: string;
+}
+
+const progressByMeter = new Map<string, FirmwareProgress>();
+
+/**
+ * Handle a `solargrid/meters/{id}/firmware/progress` message
+ * (`{ percent, stage, error? }`). A reported error marks the update failed.
+ */
+export function handleFirmwareProgressMessage(
+  meterId: string,
+  payload: Buffer | string | Record<string, unknown>,
+): FirmwareProgress | null {
+  let data: unknown = payload;
+  if (Buffer.isBuffer(payload) || typeof payload === 'string') {
+    try {
+      data = JSON.parse(payload.toString());
+    } catch {
+      return null;
+    }
+  }
+  if (!data || typeof data !== 'object') return null;
+  const { percent, stage, error } = data as { percent?: unknown; stage?: unknown; error?: unknown };
+  const pct = Number(percent);
+  if (!Number.isFinite(pct)) return null;
+
+  const progress: FirmwareProgress = {
+    percent: Math.min(100, Math.max(0, Math.round(pct))),
+    stage: typeof stage === 'string' ? stage.slice(0, 100) : 'unknown',
+    error: typeof error === 'string' && error ? error.slice(0, 500) : null,
+    updated_at: new Date().toISOString(),
+  };
+  progressByMeter.set(meterId, progress);
+
+  if (progress.error) {
+    recordUpdateStatus(meterId, 'failed', progress.error);
+  } else if (progress.percent >= 100) {
+    recordUpdateStatus(meterId, 'success');
+  } else {
+    recordUpdateStatus(meterId, 'in_progress');
+  }
+  return progress;
+}
+
+export function getFirmwareProgress(meterId: string): FirmwareProgress | null {
+  return progressByMeter.get(meterId) ?? null;
+}
+
+/** Latest update record for a meter in any state (including failed). */
+export function getLatestUpdate(meterId: string): FirmwareUpdate | null {
+  const row = getDb()
+    .prepare('SELECT * FROM firmware_updates WHERE meter_id = ? ORDER BY id DESC LIMIT 1')
+    .get(meterId) as FirmwareUpdate | undefined;
+  return row ?? null;
+}
+
+/** Re-queue the meter's most recent failed update as a fresh pending one. */
+export function retryFailedUpdate(meterId: string): FirmwareUpdate | null {
+  const latest = getLatestUpdate(meterId);
+  if (!latest || (latest.status !== 'failed' && latest.status !== 'rolled_back')) return null;
+  progressByMeter.delete(meterId);
+  return createUpdate(meterId, latest.firmware_version_id, latest.previous_version);
 }

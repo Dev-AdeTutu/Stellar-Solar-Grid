@@ -49,6 +49,13 @@ export const typeDefs = /* GraphQL */ `
 
   type UsageUpdate { meterId: String!, units: Float!, cost: String!, updatedAt: String! }
 
+  type VppCapacity {
+    total_enrolled_kw: Float!
+    available_kw: Float!
+    dispatched_kw: Float!
+    meters_online: Int!
+  }
+
   """A prepaid smart meter registered on-chain."""
   type Meter {
     id: String!
@@ -445,10 +452,13 @@ export const typeDefs = /* GraphQL */ `
   # ── Roots ──────────────────────────────────────────────────────────────────
 
   type Subscription {
+    """Pushes the latest on-chain balance after a successful IoT usage batch. Subscribe with the meter ID; balance is returned in stroops as a string."""
+    meterBalanceUpdated(meterId: String!): MeterBalance!
     meterBalanceChanged(meterId: String!): MeterBalance!
     meterStatusChanged(meterId: String!): MeterStatus!
     paymentConfirmed(address: String!): Payment!
     usageUpdated(meterId: String!): UsageUpdate!
+    vppCapacityUpdated: VppCapacity!
   }
 
   type Query {
@@ -470,6 +480,8 @@ export const typeDefs = /* GraphQL */ `
     expiringCertifications(withinDays: Int = 30): [Certification!]!
 
     weather(lat: Float!, lon: Float!): Weather!
+
+    vppCapacity: VppCapacity!
 
     stakingStats: StakingStats!
     staker(address: String!): StakerInfo!

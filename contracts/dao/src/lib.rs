@@ -1,7 +1,48 @@
+//! Governance DAO: token-weighted / quadratic / time-weighted voting, a
+//! category-specific time-lock on every executed proposal, and the DAO treasury.
+//!
+//! ## Treasury multi-sig for large spends (#1329)
+//!
+//! Treasury spends strictly above [`TREASURY_MULTISIG_THRESHOLD`] need, in
+//! addition to a passing vote and the time-lock, M-of-N approval from
+//! TreasurySigners held in the `multisig_wallet` contract. `execute_proposal`
+//! enforces this by calling `consume_treasury_spend` on the configured
+//! multisig contract; execution fails (and no funds move) until enough
+//! treasury signers have approved the exact proposal/recipient/amount, and
+//! fails closed if no multisig contract is configured at all. Spends at or
+//! below the threshold execute on the vote + time-lock alone, as before.
+//!
+//! Every proposal declares a `ProposalCategory` (`Routine`, `Financial`, or
+//! `Upgrade`) and waits for that category's delay measured from creation.
+//! Treasury-signer administration rides the normal voted and time-locked path
+//! via reserved `parameter_key`s, with `treasury_recipient` carrying the
+//! address concerned and `treasury_amount` required to be 0:
+//!
+//! * `TS_MSIG` — set the multisig wallet contract address (bootstrap).
+//! * `TS_ADD` / `TS_DEL` — appoint / remove a TreasurySigner.
+//! * `TS_CFG` — set required approvals M (`parameter_value`).
+//!
+//! These take effect only inside `execute_proposal`, i.e. after quorum, a
+//! majority, and the time-lock. The multisig contract in turn only accepts
+//! signer changes authorized by this DAO contract's address, so there is no
+//! direct admin shortcut around governance.
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, Map, String, Symbol, Vec,
+    contract, contractimpl, contracttype, symbol_short, vec, Address, Env, IntoVal, String, Symbol,
 };
+
+/// Treasury spends strictly above this amount additionally require M-of-N
+/// TreasurySigner approval in the multisig wallet (#1329). Keep in sync
+/// with `multisig_wallet::TREASURY_MULTISIG_THRESHOLD`.
+pub const TREASURY_MULTISIG_THRESHOLD: i128 = 10_000;
+/// Governance proposal categories select their own execution delay.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProposalCategory {
+    Routine,
+    Financial,
+    Upgrade,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,6 +92,8 @@ pub struct Proposal {
     pub votes_for: i128,
     pub votes_against: i128,
     pub voting_mode: VotingMode,
+    pub category: ProposalCategory,
+    pub timelock_delay: u64,
     pub created_at: u64,
     pub voting_ends_at: u64,
     pub execution_eta: u64,
@@ -64,13 +107,15 @@ pub enum DataKey {
     Proposal(u64),
     ProposalCount,
     HasVoted(u64, Address),
-    TimelockDelay,
+    TimelockDelay(ProposalCategory),
     VotingPeriod,
     QuorumVotes,
     TreasuryBalance,
     PlatformParam(Symbol),
     HoldSince(Address),
     Lock(Address),
+    /// Address of the multisig wallet holding TreasurySigners (#1329).
+    TreasuryMultisig,
 }
 
 #[contract]
@@ -78,18 +123,32 @@ pub struct GovernanceDaoContract;
 
 #[contractimpl]
 impl GovernanceDaoContract {
-    /// Initialize DAO parameters, timelock delay, voting period, and initial quorum
+    /// Initialize DAO parameters, category timelocks, voting period, and quorum.
     pub fn initialize(
         env: Env,
         initial_member: Address,
         initial_supply: i128,
         voting_period: u64,
-        timelock_delay: u64,
+        routine_timelock_delay: u64,
+        financial_timelock_delay: u64,
+        upgrade_timelock_delay: u64,
         quorum_votes: i128,
     ) {
+        assert!(
+            !env.storage().instance().has(&DataKey::ProposalCount),
+            "DAO is already initialized"
+        );
+        initial_member.require_auth();
+        let now = env.ledger().timestamp();
+        assert!(
+            now.checked_add(routine_timelock_delay).is_some()
+                && now.checked_add(financial_timelock_delay).is_some()
+                && now.checked_add(upgrade_timelock_delay).is_some(),
+            "Timelock delay overflows ledger timestamp"
+        );
         env.storage()
             .instance()
-            .set(&DataKey::HoldSince(initial_member.clone()), &env.ledger().timestamp());
+            .set(&DataKey::HoldSince(initial_member.clone()), &now);
         env.storage()
             .instance()
             .set(&DataKey::GovTokenBalance(initial_member), &initial_supply);
@@ -99,15 +158,22 @@ impl GovernanceDaoContract {
         env.storage()
             .instance()
             .set(&DataKey::VotingPeriod, &voting_period);
-        env.storage()
-            .instance()
-            .set(&DataKey::TimelockDelay, &timelock_delay);
+        env.storage().instance().set(
+            &DataKey::TimelockDelay(ProposalCategory::Routine),
+            &routine_timelock_delay,
+        );
+        env.storage().instance().set(
+            &DataKey::TimelockDelay(ProposalCategory::Financial),
+            &financial_timelock_delay,
+        );
+        env.storage().instance().set(
+            &DataKey::TimelockDelay(ProposalCategory::Upgrade),
+            &upgrade_timelock_delay,
+        );
         env.storage()
             .instance()
             .set(&DataKey::QuorumVotes, &quorum_votes);
-        env.storage()
-            .instance()
-            .set(&DataKey::ProposalCount, &0u64);
+        env.storage().instance().set(&DataKey::ProposalCount, &0u64);
         env.storage()
             .instance()
             .set(&DataKey::TreasuryBalance, &0i128);
@@ -192,10 +258,50 @@ impl GovernanceDaoContract {
         treasury_recipient: Option<Address>,
         treasury_amount: i128,
         voting_mode: VotingMode,
+        category: ProposalCategory,
     ) -> u64 {
         proposer.require_auth();
         let balance = Self::token_balance(env.clone(), proposer.clone());
         assert!(balance > 0, "Proposer must hold governance tokens");
+        if treasury_amount > 0 {
+            assert!(
+                category == ProposalCategory::Financial,
+                "Treasury disbursements must use Financial category"
+            );
+        }
+
+        // Reserved treasury-multisig administration keys (#1329): the address
+        // concerned rides in `treasury_recipient` and no funds may move.
+        if Self::is_treasury_admin_key(&parameter_key) {
+            // TS_CFG carries only a number (parameter_value); the other
+            // admin keys need the address they act on.
+            assert!(
+                parameter_key == symbol_short!("TS_CFG") || treasury_recipient.is_some(),
+                "Treasury admin proposal needs a target address"
+            );
+            assert_eq!(
+                treasury_amount, 0,
+                "Treasury admin proposal cannot disburse funds"
+            );
+        }
+
+        // Timelock settings are governance-controlled; making a change itself
+        // an Upgrade proposal prevents shorter category delays from bypassing
+        // the DAO's upgrade delay.
+        if Self::is_timelock_admin_key(&parameter_key) {
+            assert!(
+                category == ProposalCategory::Upgrade,
+                "Timelock changes must use Upgrade category"
+            );
+            assert_eq!(
+                treasury_amount, 0,
+                "Timelock change proposal cannot disburse funds"
+            );
+            assert!(
+                parameter_value >= 0 && parameter_value <= u64::MAX as i128,
+                "Invalid timelock delay"
+            );
+        }
 
         let count: u64 = env
             .storage()
@@ -204,6 +310,11 @@ impl GovernanceDaoContract {
             .unwrap_or(0);
         let id = count + 1;
         let now = env.ledger().timestamp();
+        let timelock_delay = Self::timelock_delay(env.clone(), category.clone());
+        assert!(
+            now.checked_add(timelock_delay).is_some(),
+            "Proposal execution time overflow"
+        );
         let voting_period: u64 = env
             .storage()
             .instance()
@@ -222,6 +333,8 @@ impl GovernanceDaoContract {
             votes_for: 0,
             votes_against: 0,
             voting_mode,
+            category,
+            timelock_delay,
             created_at: now,
             voting_ends_at: now + voting_period,
             execution_eta: 0,
@@ -231,14 +344,18 @@ impl GovernanceDaoContract {
         env.storage()
             .instance()
             .set(&DataKey::Proposal(id), &proposal);
-        env.storage()
-            .instance()
-            .set(&DataKey::ProposalCount, &id);
+        env.storage().instance().set(&DataKey::ProposalCount, &id);
         id
     }
 
     /// Cast a vote using either TokenWeighted or Quadratic voting
-    pub fn cast_vote(env: Env, proposal_id: u64, voter: Address, support: bool, token_amount: i128) {
+    pub fn cast_vote(
+        env: Env,
+        proposal_id: u64,
+        voter: Address,
+        support: bool,
+        token_amount: i128,
+    ) {
         voter.require_auth();
         let mut proposal: Proposal = env
             .storage()
@@ -326,13 +443,11 @@ impl GovernanceDaoContract {
         let total_votes = proposal.votes_for + proposal.votes_against;
 
         if total_votes >= quorum && proposal.votes_for > proposal.votes_against {
-            let timelock: u64 = env
-                .storage()
-                .instance()
-                .get(&DataKey::TimelockDelay)
-                .unwrap_or(3600);
             proposal.status = ProposalStatus::Queued;
-            proposal.execution_eta = env.ledger().timestamp() + timelock;
+            proposal.execution_eta = proposal
+                .created_at
+                .checked_add(proposal.timelock_delay)
+                .expect("Proposal execution time overflow");
         } else {
             proposal.status = ProposalStatus::Rejected;
         }
@@ -356,8 +471,13 @@ impl GovernanceDaoContract {
             proposal.status == ProposalStatus::Queued,
             "Proposal is not queued for execution"
         );
+        let category_unlock_at = proposal
+            .created_at
+            .checked_add(proposal.timelock_delay)
+            .expect("Proposal execution time overflow");
         assert!(
-            env.ledger().timestamp() >= proposal.execution_eta,
+            env.ledger().timestamp() >= category_unlock_at
+                && env.ledger().timestamp() >= proposal.execution_eta,
             "Timelock period has not elapsed"
         );
 
@@ -367,6 +487,15 @@ impl GovernanceDaoContract {
             &proposal.parameter_value,
         );
 
+        // Treasury-multisig administration (#1329): only reachable here,
+        // after a passing vote and the time-lock.
+        if Self::is_treasury_admin_key(&proposal.parameter_key) {
+            Self::execute_treasury_admin(&env, &proposal);
+        }
+        if Self::is_timelock_admin_key(&proposal.parameter_key) {
+            Self::execute_timelock_admin(&env, &proposal);
+        }
+
         // Process DAO treasury disbursement if specified
         if proposal.treasury_amount > 0 {
             let current_treasury = Self::treasury_balance(env.clone());
@@ -374,6 +503,30 @@ impl GovernanceDaoContract {
                 current_treasury >= proposal.treasury_amount,
                 "Insufficient treasury funds"
             );
+            // Large spends additionally need M-of-N TreasurySigner approval
+            // (#1329). Fail closed: no configured multisig, no large spend.
+            if proposal.treasury_amount > TREASURY_MULTISIG_THRESHOLD {
+                let multisig = Self::get_treasury_multisig(env.clone())
+                    .expect("Treasury multisig not configured for large spend");
+                let recipient = proposal
+                    .treasury_recipient
+                    .clone()
+                    .expect("Large treasury spend needs a recipient");
+                let consumed = env.try_invoke_contract::<bool, soroban_sdk::Error>(
+                    &multisig,
+                    &Symbol::new(&env, "consume_treasury_spend"),
+                    vec![
+                        &env,
+                        proposal_id.into_val(&env),
+                        recipient.into_val(&env),
+                        proposal.treasury_amount.into_val(&env),
+                    ],
+                );
+                assert!(
+                    matches!(consumed, Ok(Ok(true))),
+                    "Large treasury spend lacks M-of-N treasury signer approval"
+                );
+            }
             env.storage().instance().set(
                 &DataKey::TreasuryBalance,
                 &(current_treasury - proposal.treasury_amount),
@@ -402,12 +555,132 @@ impl GovernanceDaoContract {
             .unwrap_or(0)
     }
 
+    /// Multisig wallet contract holding the TreasurySigners, if configured
+    /// by an executed `TS_MSIG` proposal (#1329).
+    pub fn get_treasury_multisig(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::TreasuryMultisig)
+    }
+
+    /// Read the configured delay for a proposal category.
+    pub fn get_timelock_delay(env: Env, category: ProposalCategory) -> u64 {
+        Self::timelock_delay(env, category)
+    }
+
+    /// Amount above which treasury spends need M-of-N signer approval.
+    pub fn treasury_multisig_threshold(_env: Env) -> i128 {
+        TREASURY_MULTISIG_THRESHOLD
+    }
+
+    fn is_treasury_admin_key(key: &Symbol) -> bool {
+        *key == symbol_short!("TS_MSIG")
+            || *key == symbol_short!("TS_ADD")
+            || *key == symbol_short!("TS_DEL")
+            || *key == symbol_short!("TS_CFG")
+    }
+
+    fn is_timelock_admin_key(key: &Symbol) -> bool {
+        *key == symbol_short!("TL_ROUT")
+            || *key == symbol_short!("TL_FIN")
+            || *key == symbol_short!("TL_UPG")
+    }
+
+    fn timelock_delay(env: Env, category: ProposalCategory) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TimelockDelay(category))
+            .expect("DAO timelocks are not initialized")
+    }
+
+    /// Apply a timelock change only at the end of an Upgrade-category
+    /// proposal's normal voting and execution process.
+    fn execute_timelock_admin(env: &Env, proposal: &Proposal) {
+        assert!(
+            proposal.category == ProposalCategory::Upgrade,
+            "Timelock changes must use Upgrade category"
+        );
+        assert!(
+            proposal.treasury_amount == 0
+                && proposal.parameter_value >= 0
+                && proposal.parameter_value <= u64::MAX as i128,
+            "Invalid timelock delay"
+        );
+        let category = if proposal.parameter_key == symbol_short!("TL_ROUT") {
+            ProposalCategory::Routine
+        } else if proposal.parameter_key == symbol_short!("TL_FIN") {
+            ProposalCategory::Financial
+        } else {
+            ProposalCategory::Upgrade
+        };
+        let delay = proposal.parameter_value as u64;
+        assert!(
+            env.ledger().timestamp().checked_add(delay).is_some(),
+            "Timelock delay overflows ledger timestamp"
+        );
+        env.storage()
+            .instance()
+            .set(&DataKey::TimelockDelay(category), &delay);
+    }
+
+    /// Apply a reserved treasury-admin proposal at execution time. Signer
+    /// changes are forwarded to the multisig wallet, which only accepts
+    /// them authorized by this contract (the governance address).
+    fn execute_treasury_admin(env: &Env, proposal: &Proposal) {
+        if proposal.parameter_key == symbol_short!("TS_CFG") {
+            let multisig =
+                Self::get_treasury_multisig(env.clone()).expect("Treasury multisig not configured");
+            assert!(
+                proposal.parameter_value > 0 && proposal.parameter_value <= u32::MAX as i128,
+                "Invalid required approvals"
+            );
+            let result = env.try_invoke_contract::<(), soroban_sdk::Error>(
+                &multisig,
+                &Symbol::new(env, "set_treasury_required_approvals"),
+                vec![env, (proposal.parameter_value as u32).into_val(env)],
+            );
+            assert!(
+                matches!(result, Ok(Ok(()))),
+                "Treasury multisig admin call failed"
+            );
+            return;
+        }
+        let target = proposal
+            .treasury_recipient
+            .clone()
+            .expect("Treasury admin proposal needs a target address");
+        if proposal.parameter_key == symbol_short!("TS_MSIG") {
+            env.storage()
+                .instance()
+                .set(&DataKey::TreasuryMultisig, &target);
+            return;
+        }
+        let multisig =
+            Self::get_treasury_multisig(env.clone()).expect("Treasury multisig not configured");
+        let function = if proposal.parameter_key == symbol_short!("TS_ADD") {
+            "add_treasury_signer"
+        } else {
+            "remove_treasury_signer"
+        };
+        let args = vec![env, target.into_val(env)];
+        let result = env.try_invoke_contract::<(), soroban_sdk::Error>(
+            &multisig,
+            &Symbol::new(env, function),
+            args,
+        );
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "Treasury multisig admin call failed"
+        );
+    }
+
     /// Lock tokens for `duration` seconds to gain a voting boost (#1056).
     /// Locks can only be extended, never shortened or reduced.
     pub fn lock_tokens(env: Env, voter: Address, amount: i128, duration: u64) -> TokenLock {
         voter.require_auth();
         assert!(amount > 0, "Lock amount must be positive");
-        assert!(duration > 0 && duration <= MAX_LOCK_SECONDS, "Invalid lock duration");
+        assert!(
+            duration > 0 && duration <= MAX_LOCK_SECONDS,
+            "Invalid lock duration"
+        );
         assert!(
             Self::token_balance(env.clone(), voter.clone()) >= amount,
             "Insufficient governance tokens"
@@ -417,7 +690,11 @@ impl GovernanceDaoContract {
             assert!(amount >= existing.amount, "Cannot reduce locked amount");
             assert!(unlock_at >= existing.unlock_at, "Cannot shorten lock");
         }
-        let lock = TokenLock { amount, unlock_at, duration };
+        let lock = TokenLock {
+            amount,
+            unlock_at,
+            duration,
+        };
         env.storage().instance().set(&DataKey::Lock(voter), &lock);
         lock
     }

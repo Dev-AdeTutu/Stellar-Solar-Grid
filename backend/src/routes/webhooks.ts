@@ -27,7 +27,8 @@ export const webhookRouter = Router();
 export function verifySignature(rawBody: Buffer, signature: string): boolean {
   const secret = process.env.TELECOM_WEBHOOK_SECRET;
   // An empty body is never a legitimate signed delivery (#1128).
-  if (!secret || rawBody.length === 0) return false;
+  if (!secret || !rawBody || rawBody.length === 0) return false;
+  if (typeof signature !== "string" || signature.length === 0) return false;
   const expected = Buffer.from(
     "sha256=" + crypto.createHmac("sha256", secret).update(rawBody).digest("hex"),
   );
@@ -54,7 +55,12 @@ export function requireWebhookSignature(
       .json({ error: "Request body must not be empty", code: "EMPTY_BODY" });
   }
   const signature = req.headers["x-webhook-signature"];
-  if (typeof signature !== "string" || !signature || !verifySignature(rawBody, signature)) {
+  if (typeof signature !== "string" || signature.length === 0) {
+    return res
+      .status(401)
+      .json({ error: "Missing webhook signature", code: "UNAUTHORIZED" });
+  }
+  if (!verifySignature(rawBody, signature)) {
     return res
       .status(401)
       .json({ error: "Invalid webhook signature", code: "UNAUTHORIZED" });

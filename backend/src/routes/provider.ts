@@ -12,6 +12,7 @@ import { Router } from "express";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import ExcelJS from "exceljs";
 import { stellarService } from "../lib/stellar.js";
+import { fetchAllMeters } from "../lib/allMeters.js";
 import { asyncHandler } from "../lib/asyncHandler.js";
 import { requireAdminKey } from "../middleware/adminAuth.js";
 import { registerWebhook } from "../lib/webhookRegistry.js";
@@ -111,9 +112,8 @@ providerRouter.get(
       return res.json(revenueCache.data);
     }
 
-    // Fetch all meters for aggregate stats
-    const allMetersResult = await stellarService.query("get_all_meters", []);
-    const meters = (StellarSdk.scValToNative(allMetersResult) as any[]) ?? [];
+    // Fetch all meters for aggregate stats (paginated on-chain, Issue #1325)
+    const meters = await fetchAllMeters(stellarService);
     const totalMeters = meters.length;
     const activeMeters = meters.filter((m: any) => m.active).length;
     const totalUnitsUsed = meters.reduce(

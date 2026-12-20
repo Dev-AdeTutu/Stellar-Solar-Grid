@@ -1,6 +1,7 @@
 import { Router } from "express";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { server, CONTRACT_ID, stellarService } from "../lib/stellar.js";
+import { fetchAllMeters } from "../lib/allMeters.js";
 import { asyncHandler } from "../lib/asyncHandler.js";
 import { logger } from "../lib/logger.js";
 import { register } from "../lib/metrics.js";
@@ -100,8 +101,7 @@ statsRouter.get("/meters-by-plan", asyncHandler(async (_req, res) => {
     RedisCache.statsKey("meters_by_plan"),
     CACHE_TTL.STATS_AGGREGATES,
     async () => {
-      const result = await stellarService.query("get_all_meters", []);
-      const meters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+      const meters = await fetchAllMeters(stellarService);
       const breakdown = emptyPlanBreakdown();
 
       for (const meter of meters) {
@@ -125,8 +125,7 @@ statsRouter.get("/", asyncHandler(async (_req, res) => {
     RedisCache.statsKey("overview"),
     CACHE_TTL.STATS_AGGREGATES,
     async () => {
-      const result = await stellarService.query("get_all_meters", []);
-      const meters = (StellarSdk.scValToNative(result) as any[]) ?? [];
+      const meters = await fetchAllMeters(stellarService);
       const total = meters.length;
       const active = meters.filter((m: any) => m.active).length;
       const units = meters.reduce((s: number, m: any) => s + Number(m.units_used), 0);

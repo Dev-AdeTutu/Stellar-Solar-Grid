@@ -1,7 +1,8 @@
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import OfflinePaymentModal from "@/components/OfflinePaymentModal";
 import { useOffline } from "@/hooks/useOffline";
+import { I18nProvider } from "@/components/I18nProvider";
 
 jest.mock("@/hooks/useOffline");
 
@@ -12,6 +13,7 @@ describe("OfflinePaymentModal", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    window.localStorage.clear();
     mockUseOffline.mockReturnValue(false);
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText: jest.fn().mockResolvedValue(undefined) },
@@ -22,6 +24,20 @@ describe("OfflinePaymentModal", () => {
   it("builds the SMS example from the provided meterId", () => {
     render(<OfflinePaymentModal meterId="M42" onClose={onClose} />);
     expect(screen.getByText("PAY M42 5 D")).toBeInTheDocument();
+  });
+
+  it("renders Swahili payment instructions when Swahili is selected", async () => {
+    window.localStorage.setItem("sg_locale", "sw");
+    render(
+      <I18nProvider>
+        <OfflinePaymentModal onClose={onClose} />
+      </I18nProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Hakuna Intaneti? Lipa kwa SMS" })).toBeInTheDocument(),
+    );
+    expect(screen.getByText("Misimbo ya Mpango")).toBeInTheDocument();
   });
 
   it("falls back to METER1 when meterId is omitted", () => {

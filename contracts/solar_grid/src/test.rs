@@ -1082,4 +1082,181 @@ mod batch_and_market_tests {
         );
         assert_eq!(result, Err(Ok(Error::Unauthorized)));
     }
+
+    // ------------------------------------------------------------------
+    // Prepaid bundle package tests
+    // ------------------------------------------------------------------
+
+    fn setup_bundle_meter(
+        env: &Env,
+        client: &SolarGridContractClient<'static>,
+        token_address: &Address,
+        owner: &Address,
+    ) -> String {
+        let meter_id = String::from_str(env, "SG-2024-BNDMTR");
+        let token_admin_client = token::StellarAssetClient::new(env, token_address);
+        client.allowlist_add(owner);
+        client.register_meter(&meter_id, owner);
+        token_admin_client.mint(owner, &100_000_000_i128);
+        meter_id
+    }
+
+    #[test]
+    fn test_create_bundle_admin_only() {
+        let (env, client, _admin, _token_address) = setup_with_token();
+        let attacker = Address::generate(&env);
+        let result = client.try_create_bundle(
+            &attacker,
+            &String::from_str(&env, "bundle-100"),
+            &100_i128,
+            &1_000_i128,
+            &10_u32,
+            &30_u32,
+        );
+        assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    }
+
+    #[test]
+    fn test_create_bundle_rejects_invalid_inputs() {
+        let (env, client, admin, _token_address) = setup_with_token();
+
+        // Zero kWh
+        let zero_kwh = client.try_create_bundle(
+            &admin,
+            &String::from_str(&env, "zero-kwh"),
+            &0_i128,
+            &1_000_i128,
+            &10_u32,
+            &30_u32,
+        );
+        assert!(zero_kwh.is_err());
+
+        // Zero price
+        let zero_price = client.try_create_bundle(
+            &admin,
+            &String::from_str(&env, "zero-price"),
+            &100_i128,
+            &0_i128,
+            &10_u32,
+            &30_u32,
+        );
+        assert!(zero_price.is_err());
+
+        // Discount > 100
+        let bad_discount = client.try_create_bundle(
+            &admin,
+            &String::from_str(&env, "bad-discount"),
+            &100_i128,
+            &1_000_i128,
+            &101_u32,
+            &30_u32,
+        );
+        assert!(bad_discount.is_err());
+    }
+
+    #[test]
+    fn test_purchase_bundle_transfers_discounted_price_and_credits_units() {
+        let (env, client, admin, token_address) = setup_with_token();
+        let owner = Address::generate(&env);
+        let meter_id = setup_bundle_meter(&env, &client, &token_address, &owner);
+
+        client.create_bundle(
+            &admin,
+            &String::from_str(&env, "bundle-100"),
+            &100_i128,
+            &1_000_i128,
+            &10_u32,
+            &30_u32,
+        );
+
+        let tc = token::Client::new(&env, &token_address);
+        let before = tc.balance(&owner);
+
+        client.purchase_bundle(&meter_id, &owner, &String::from_str(&env, "bundle-100"));
+
+        // 10% discount on 1_000 => 900 transferred.
+        let after = tc.balance(&owner);
+        assert_eq!(before - after, 900_i128);
+
+        // Bundle units credited separately.
+        assert_eq!(client.get_bundle_units(&meter_id), 100_i128);
+    }
+
+    #[test]
+    fn test_bundle_units_tracked_separately_from_regular_balance() {
+        let (env, client, admin, token_address) = setup_with_token();
+        let owner = Address::generate(&env);
+        let meter_id = setup_bundle_meter(&env, &client, &token_address, &owner);
+
+        // Regular balance via a time-based payment.
+        client.make_payment(&meter_id, &owner, &1_000_000_i128, &PaymentPlan::Daily);
+        let regular_before = client.get_meter(&meter_id).unwrap().balance;
+
+        client.create_bundle(
+            &admin,
+            &String::from_str(&env, "bundle-100"),
+            &100_i128,
+            &1_000_i128,
+            &10_u32,
+            &30_u32,
+        );
+        client.purchase_bundle(&meter_id, &owner, &String::from_str(&env, "bundle-100"));
+
+        // Regular balance unchanged by bundle purchase.
+        let regular_after = client.get_meter(&meter_id).unwrap().balance;
+        assert_eq!(regular_before, regular_after);
+        assert_eq!(client.get_bundle_units(&meter_id), 100_i128);
+    }
+
+    #[test]
+    fn test_bundle_purchased_event_emitted() {
+        let (env, client, admin, token_address) = setup_with_token();
+        let owner = Address::generate(&env);
+        let meter_id = setup_bundle_meter(&env, &client, &token_address, &owner);
+
+        client.create_bundle(
+            &admin,
+            &String::from_str(&env, "bundle-100"),
+            &100_i128,
+            &1_000_i128,
+            &10_u32,
+            &30_u32,
+        );
+        client.purchase_bundle(&meter_id, &owner, &String::from_str(&env, "bundle-100"));
+
+        let events = env.events().all();
+        let topic = (symbol_short!("bundle_buy"), meter_id.clone()).into_val(&env);
+        let mut found = false;
+        for (topics, _data) in events.iter() {
+            if topics == topic {
+                found = true;
+            }
+        }
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_units_expire_after_expiry_days() {
+        let (env, client, admin, token_address) = setup_with_token();
+        let owner = Address::generate(&env);
+        let meter_id = setup_bundle_meter(&env, &client, &token_address, &owner);
+
+        client.create_bundle(
+            &admin,
+            &String::from_str(&env, "bundle-100"),
+            &100_i128,
+            &1_000_i128,
+            &10_u32,
+            &30_u32,
+        );
+        client.purchase_bundle(&meter_id, &owner, &String::from_str(&env, "bundle-100"));
+        assert_eq!(client.get_bundle_units(&meter_id), 100_i128);
+
+        // Advance past expiry_days (30 days).
+        let expiry = env.ledger().timestamp() + 30 * 86_400 + 1;
+        env.ledger().set_timestamp(expiry);
+
+        // Expired units are no longer usable.
+        assert_eq!(client.get_bundle_units(&meter_id), 0_i128);
+    }
 }

@@ -42,6 +42,9 @@ components:
     Error:
       type: object
       required: [error]
+      example:
+        error: Meter METER-001 was not found
+        code: METER_NOT_FOUND
       properties:
         error:
           type: string
@@ -191,6 +194,13 @@ components:
       type: object
       description: Result of a remote meter diagnostic command (#993)
       required: [id, meterId, command, status, startedAt]
+      example:
+        id: 42
+        meterId: METER-001
+        command: check_connectivity
+        status: success
+        startedAt: "2026-12-18T16:30:00Z"
+        completedAt: "2026-12-18T16:30:04Z"
       properties:
         id: { type: integer }
         meterId: { type: string }
@@ -208,6 +218,11 @@ components:
     MeterBalance:
       type: object
       required: [meter_id, balance, units_used, active]
+      example:
+        meter_id: METER-001
+        balance: 12500000
+        units_used: 1842
+        active: true
       properties:
         meter_id:
           type: string

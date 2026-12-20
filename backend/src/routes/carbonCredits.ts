@@ -45,6 +45,8 @@ import {
   placeAsk,
   getOrderBook,
   getIndexPrice,
+  registerAuditor,
+  getAuditStatus,
 } from "../lib/carbonCredits.js";
 
 function errorStatus(err: any): number {
@@ -56,7 +58,11 @@ function errorStatus(err: any): number {
     case "FORBIDDEN":
       return 403;
     case "UNAUTHORIZED":
+    case "AUDITOR_NOT_ACCREDITED":
+    case "INVALID_AUDITOR_SIGNATURE":
       return 401;
+    case "AUDIT_REQUIRED":
+      return 403;
     default:
       return 400;
   }
@@ -88,11 +94,13 @@ carbonCreditsRouter.get(
 carbonCreditsRouter.post(
   "/issue",
   asyncHandler(async (req: Request, res: Response) => {
-    const { ownerId, kwhProduced, meterId, vintage } = req.body as {
+    const { ownerId, kwhProduced, meterId, vintage, auditorId, auditorSignature } = req.body as {
       ownerId?: string;
       kwhProduced?: number;
       meterId?: string;
       vintage?: string;
+      auditorId?: string;
+      auditorSignature?: string;
     };
     if (!ownerId || typeof ownerId !== "string") {
       return res.status(400).json({ error: "ownerId is required" });
@@ -101,8 +109,12 @@ carbonCreditsRouter.post(
     if (!Number.isFinite(kwh) || kwh <= 0) {
       return res.status(400).json({ error: "kwhProduced must be a positive number" });
     }
-    const credit = issueCredit({ ownerId, kwhProduced: kwh, meterId, vintage });
-    res.status(201).json(credit);
+    try {
+      const credit = issueCredit({ ownerId, kwhProduced: kwh, meterId, vintage, auditorId, auditorSignature });
+      res.status(201).json(credit);
+    } catch (err: any) {
+      res.status(errorStatus(err)).json({ error: err.message, code: err.code });
+    }
   }),
 );
 
@@ -271,6 +283,39 @@ carbonCreditsRouter.get(
   }),
 );
 
+// Auditor registry + audit status (#1324). Mounted under /api/carbon-credits;
+// the issue's GET /api/carbon/credits/:id/audit-status maps to this handler.
+carbonCreditsRouter.post(
+  "/auditors",
+  requireAdminKey,
+  asyncHandler(async (req: Request, res: Response) => {
+    const { auditorId, publicKey, accreditationExpiry } = req.body as {
+      auditorId?: string;
+      publicKey?: string;
+      accreditationExpiry?: string;
+    };
+    if (!auditorId || !publicKey || !accreditationExpiry) {
+      return res.status(400).json({ error: "auditorId, publicKey and accreditationExpiry are required" });
+    }
+    try {
+      res.status(201).json(registerAuditor({ auditorId, publicKey, accreditationExpiry }));
+    } catch (err: any) {
+      res.status(errorStatus(err)).json({ error: err.message, code: err.code });
+    }
+  }),
+);
+
+carbonCreditsRouter.get(
+  "/:id/audit-status",
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      res.json(getAuditStatus(req.params.id));
+    } catch (err: any) {
+      res.status(errorStatus(err)).json({ error: err.message, code: err.code });
+    }
+  }),
+);
+
 carbonCreditsRouter.get(
   "/:id",
   asyncHandler(async (req: Request, res: Response) => {
@@ -280,19 +325,25 @@ carbonCreditsRouter.get(
   }),
 );
 
+export type CarbonLedgerSettler = (creditId: string, actor: string) => Promise<void>;
+let ledgerSettler: CarbonLedgerSettler = async () => {};
+/** Configure the on-chain retirement call; failures roll back the DB retirement. */
+export function setCarbonLedgerSettler(fn: CarbonLedgerSettler): void {
+  ledgerSettler = fn;
+}
+
 carbonCreditsRouter.post(
   "/:id/retire",
   asyncHandler(async (req: Request, res: Response) => {
     const { actor } = req.body as { actor?: string };
     if (!actor) return res.status(400).json({ error: "actor is required" });
     try {
-      const credit = await retireCreditWithLedger(req.params.id, actor, async () => {
-        // Ledger settlement hook. Integrate with on-chain retirement when configured.
-      });
+      // Local retirement is rolled back if on-chain settlement throws (#1118).
+      const credit = await retireCreditWithLedger(req.params.id, actor, () => ledgerSettler(req.params.id, actor));
       res.json(credit);
     } catch (err: any) {
-      const status = err.code === "NOT_FOUND" ? 404 : err.code === "CONFLICT" ? 409 : 400;
-      res.status(status).json({ error: err.message });
+      const status = err.code === "NOT_FOUND" ? 404 : err.code === "CONFLICT" ? 409 : err.code ? 400 : 502;
+      res.status(status).json({ error: err.message, rolledBack: status === 502 });
     }
   }),
 );

@@ -17,6 +17,8 @@
 import { logger } from '../lib/logger.js';
 import { getMqttClient, isMqttConnected } from './mqttClient.js';
 import { recordAuditEvent } from '../lib/audit.js';
+import { recordMeterEventSafely } from '../lib/meterEvents.js';
+import { getIoTBridgeHeartbeatLastSeen, isIoTBridgeStarted, restartIoTBridge } from './bridge.js';
 
 export type HealthCheckStatus = 'healthy' | 'degraded' | 'critical';
 
@@ -46,9 +48,13 @@ export interface RecoveryAttempt {
 }
 
 // Configuration
-const HEALTH_CHECK_INTERVAL_MS = 30000; // 30 seconds
-const MAX_AUTO_RECOVERY_ATTEMPTS = 3;
-const ESCALATION_THRESHOLD = 3;
+const configuredHeartbeatTimeout = Number(process.env.HEARTBEAT_TIMEOUT_MS ?? 30_000);
+const HEARTBEAT_TIMEOUT_MS = Number.isFinite(configuredHeartbeatTimeout) ? Math.max(1_000, configuredHeartbeatTimeout) : 30_000;
+const configuredCheckInterval = Number(process.env.SELF_HEALING_CHECK_INTERVAL_MS ?? HEARTBEAT_TIMEOUT_MS / 3);
+const HEALTH_CHECK_INTERVAL_MS = Number.isFinite(configuredCheckInterval) ? Math.max(1_000, Math.min(10_000, configuredCheckInterval)) : Math.min(10_000, HEARTBEAT_TIMEOUT_MS / 3);
+const configuredMaxRetries = Number(process.env.MAX_RESTART_RETRIES ?? 3);
+const MAX_AUTO_RECOVERY_ATTEMPTS = Number.isFinite(configuredMaxRetries) ? Math.max(1, Math.floor(configuredMaxRetries)) : 3;
+const ESCALATION_THRESHOLD = MAX_AUTO_RECOVERY_ATTEMPTS;
 const MEMORY_THRESHOLD_MB = 512;
 const MQTT_RECONNECT_TIMEOUT_MS = 5000;
 
@@ -87,11 +93,11 @@ export function startSelfHealing(): void {
   });
 
   // Initial health check
-  runHealthChecks();
+  void runHealthChecks();
 
   // Schedule periodic health checks
   healthCheckInterval = setInterval(() => {
-    runHealthChecks();
+    void runHealthChecks();
   }, HEALTH_CHECK_INTERVAL_MS);
 }
 
@@ -134,6 +140,10 @@ async function runHealthChecks(): Promise<void> {
   checks.push(cacheCheck);
   lastHealthChecks.set('cache', cacheCheck);
 
+  const bridgeHeartbeatCheck = await checkBridgeHeartbeat();
+  checks.push(bridgeHeartbeatCheck);
+  lastHealthChecks.set("bridge_heartbeat", bridgeHeartbeatCheck);
+
   // Process any critical or degraded checks
   for (const check of checks) {
     if (check.status === 'critical' || check.status === 'degraded') {
@@ -151,6 +161,23 @@ async function runHealthChecks(): Promise<void> {
   };
 
   logger.debug('Health check summary', healthSummary);
+}
+
+/** Detect a stale bridge-process heartbeat written to Redis by the bridge. */
+async function checkBridgeHeartbeat(): Promise<HealthCheck> {
+  const now = Date.now();
+  try {
+    const lastSeen = await getIoTBridgeHeartbeatLastSeen();
+    const healthy = typeof lastSeen === "number" && now - lastSeen <= HEARTBEAT_TIMEOUT_MS;
+    return {
+      name: "bridge_heartbeat",
+      status: healthy ? "healthy" : "critical",
+      message: healthy ? "IoT bridge heartbeat is current" : lastSeen === null ? "IoT bridge heartbeat is missing" : `IoT bridge heartbeat is stale by ${now - lastSeen}ms`,
+      timestamp: now,
+    };
+  } catch (error) {
+    return { name: "bridge_heartbeat", status: "critical", message: error instanceof Error ? error.message : String(error), timestamp: now };
+  }
 }
 
 /**
@@ -249,6 +276,7 @@ async function handleFailedHealthCheck(check: HealthCheck): Promise<void> {
 
   // Log recovery attempt
   logger.info('Recovery attempt', attempt);
+  recordMeterEventSafely({ meterId: check.meterId ?? 'bridge', eventType: action.success ? 'self_healing_recovery' : 'self_healing_escalation', dedupeKey: `self-healing:${issueKey}:${attempts + 1}:${action.timestamp}`, payload: { issue: check.name, attemptNumber: attempts + 1, success: action.success, target: action.target, error: action.error ?? null } });
   
   // Record in audit log
   recordAuditEvent({
@@ -283,6 +311,9 @@ async function attemptRecovery(check: HealthCheck): Promise<RecoveryAction> {
   switch (check.name) {
     case 'mqtt_connectivity':
       return await attemptMqttReconnect();
+
+    case 'bridge_heartbeat':
+      return await attemptBridgeRestart();
     
     case 'memory_usage':
       return await attemptMemoryCleanup();
@@ -298,6 +329,17 @@ async function attemptRecovery(check: HealthCheck): Promise<RecoveryAction> {
         success: false,
         error: 'Unknown recovery action',
       };
+  }
+}
+
+/** Restart the application-owned ingestion bridge after a stale heartbeat. */
+async function attemptBridgeRestart(): Promise<RecoveryAction> {
+  const timestamp = Date.now();
+  try {
+    await restartIoTBridge();
+    return { type: "restart_service", target: "iot_bridge", timestamp, success: isIoTBridgeStarted() };
+  } catch (error) {
+    return { type: "restart_service", target: "iot_bridge", timestamp, success: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 

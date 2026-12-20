@@ -17,6 +17,7 @@ pub const SLASH_BPS: i128 = 1_000;
 pub const MAX_REPUTATION: u32 = 1_000;
 pub const REPUTATION_GAIN: u32 = 5;
 pub const REPUTATION_LOSS: u32 = 100;
+pub const SLASH_COOLDOWN_LEDGERS: u64 = 1_000;
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +33,7 @@ pub struct OracleNode {
     pub stake: i128,
     pub reputation: u32,
     pub rewards: i128,
+    pub slashed_until: u64,
 }
 
 #[contracttype]
@@ -80,25 +82,20 @@ pub fn within_tolerance(value: i128, reference: i128) -> bool {
 }
 
 /// Weight used when choosing among nodes; nodes with zero reputation are ignored.
-pub fn voting_weight(node: &OracleNode) -> u32 {
-    node.reputation
-}
+pub fn voting_weight(node: &OracleNode) -> u32 { node.reputation }
+pub fn can_submit(node: &OracleNode, current_ledger: u64) -> bool { current_ledger >= node.slashed_until && node.reputation > 0 }
 
 /// Finalize a round: compute the median, slash outliers and reward honest nodes.
 /// `reward_pool` (plus slashed stake) is split equally among honest nodes.
-pub fn finalize_round(
-    env: &Env,
-    nodes: &mut Vec<OracleNode>,
-    submissions: &Vec<Submission>,
-    reward_pool: i128,
-) -> Option<RoundOutcome> {
+pub fn finalize_round(env: &Env, nodes: &mut Vec<OracleNode>, submissions: &Vec<Submission>, reward_pool: i128) -> Option<RoundOutcome> { finalize_round_at_ledger(env, nodes, submissions, reward_pool, 0) }
+pub fn finalize_round_at_ledger(env: &Env, nodes: &mut Vec<OracleNode>, submissions: &Vec<Submission>, reward_pool: i128, current_ledger: u64) -> Option<RoundOutcome> {
     if submissions.len() < MIN_SUBMISSIONS {
         return None;
     }
     let mut values = Vec::new(env);
     for s in submissions.iter() {
         if let Some(node) = find(nodes, &s.operator) {
-            if voting_weight(&node) > 0 {
+            if can_submit(&node, current_ledger) {
                 values.push_back(s.value);
             }
         }
@@ -122,6 +119,7 @@ pub fn finalize_round(
             node.stake -= penalty;
             total_slashed += penalty;
             node.reputation = node.reputation.saturating_sub(REPUTATION_LOSS);
+            node.slashed_until = current_ledger.saturating_add(SLASH_COOLDOWN_LEDGERS);
             slashed.push_back(node.operator.clone());
         }
         nodes.set(idx, node);
@@ -154,7 +152,7 @@ mod tests {
     use soroban_sdk::{testutils::Address as _, vec};
 
     fn node(env: &Env) -> OracleNode {
-        OracleNode { operator: Address::generate(env), stake: 10_000, reputation: 500, rewards: 0 }
+        OracleNode { operator: Address::generate(env), stake: 10_000, reputation: 500, rewards: 0, slashed_until: 0 }
     }
 
     #[test]

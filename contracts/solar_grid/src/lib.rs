@@ -218,6 +218,12 @@ pub enum ContractError {
     AlreadyRated = 96,
     /// Rating score must be between 1 and 5 (#1408).
     InvalidRating = 97,
+    /// No prepaid bundle exists with the given id (#965).
+    BundleNotFound = 89,
+    /// Prepaid bundle parameters are invalid (#965).
+    InvalidBundle = 90,
+    /// The prepaid bundle has expired (#965).
+    BundleExpired = 91,
 }
 
 pub mod algo_market;
@@ -245,6 +251,18 @@ const CONTRACT_VERSION: Symbol = symbol_short!("CTR_VER");
 const AUDIT_COUNT: Symbol = symbol_short!("AUD_CNT");
 /// Maximum page size for `get_audit_logs`.
 const MAX_AUDIT_PAGE: u32 = 100;
+/// Maximum number of meters accepted by `batch_deactivate_meters` (and its
+/// `batch_deactivate` alias) in a single transaction (Issue #1330).
+///
+/// Batches above ~50 meters exceed the Soroban per-transaction instruction
+/// budget and fail with resource exhaustion, so the cap is 40 to leave
+/// headroom. A contract invocation cannot split itself across transactions:
+/// callers with more than `MAX_BATCH_SIZE` meters MUST split the IDs into
+/// sub-batches of at most this size and submit one transaction per
+/// sub-batch (the backend `POST /api/meters/batch-deactivate` route does
+/// this automatically). Larger batches are rejected with
+/// [`ContractError::BatchTooLarge`].
+pub const MAX_BATCH_SIZE: u32 = 40;
 const DEFAULT_GRACE_PERIOD: u64 = 7200; // 2 hours (in seconds)
 const GRACE_PERIOD: Symbol = symbol_short!("GRACE_P");
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -290,6 +308,42 @@ const EXPORT_RATE: Symbol = symbol_short!("EXP_RATE");
 /// Maximum page size for `get_export_history` (Issue #990).
 const MAX_EXPORT_PAGE: u32 = 100;
 
+// ── Prepaid bundle packages (#965) ───────────────────────────────────────────
+
+/// Storage key for the sequential bundle id counter.
+const BUNDLE_COUNT: Symbol = symbol_short!("BND_CNT");
+/// Storage key for a per-meter prepaid bundle-unit balance.
+const BUNDLE_BAL: Symbol = symbol_short!("BND_BAL");
+/// Maximum discount percentage allowed for a prepaid bundle.
+const MAX_BUNDLE_DISCOUNT_PERCENT: u32 = 100;
+
+/// A prepaid energy bundle offered by the provider (#965).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanBundle {
+    pub kwh_amount: u64,
+    pub price: i128,
+    pub discount_percent: u32,
+    pub expiry_days: u64,
+}
+
+/// Per-meter record of purchased prepaid bundle units (#965).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundlePurchase {
+    pub kwh_amount: u64,
+    pub remaining_kwh: u64,
+    pub expires_at: u64,
+}
+
+/// Storage keys for prepaid bundles (#965).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BundleKey {
+    Bundle(u64),
+    MeterBalance(String),
+}
+
 // ── Reputation-based credit scoring (#1070) ──────────────────────────────────
 
 /// Max length (bytes) of a DID string associated with a reputation record.
@@ -314,6 +368,8 @@ const REP_ON_TIME_WINDOW_SECS: u64 = 3 * SECONDS_PER_DAY;
 /// Minimum number of recorded payments before a score is considered
 /// meaningful; below this the score is scaled down proportionally.
 const REP_MIN_PAYMENTS: u32 = 3;
+const DECAY_RATE_PER_1000_LEDGERS: u32 = 1;
+const MINIMUM_SCORE: u32 = 10;
 
 // ── Blockchain state channels (#1045) ────────────────────────────────────────
 
@@ -321,6 +377,8 @@ const REP_MIN_PAYMENTS: u32 = 3;
 const CHANNEL_COUNT: Symbol = symbol_short!("CH_CNT");
 /// Default dispute window (seconds) during which a close can be challenged.
 const DEFAULT_CHANNEL_DISPUTE_SECS: u64 = 24 * 60 * 60;
+const MIN_DISPUTE_TIMEOUT_LEDGERS: u64 = 1;
+const MAX_DISPUTE_TIMEOUT_LEDGERS: u64 = 43_200;
 /// Maximum number of off-chain updates retained per channel for dispute
 /// resolution. Older updates are pruned; only the latest state matters for
 /// settlement, but a bounded history lets a challenger prove misbehaviour.
@@ -471,6 +529,7 @@ pub struct ReputationRecord {
     pub total_bucket_volume: i128,
     /// Timestamp of the most recent payment.
     pub last_payment_at: u64,
+    pub last_activity_ledger: u64,
     /// Timestamp of the first recorded payment.
     pub first_payment_at: u64,
     /// Bounded ring buffer of recent payment entries.
@@ -942,6 +1001,7 @@ pub struct Channel {
     pub dispute_deadline: u64,
     /// Length of the dispute window for this channel.
     pub dispute_secs: u64,
+    pub dispute_timeout_ledgers: u64,
     /// Set when a close has been challenged.
     pub challenged_by: Option<Address>,
     /// Reason hash supplied by the challenger, if any.
@@ -1098,6 +1158,56 @@ pub struct MeterDeactivated {
     pub timestamp: u64,
 }
 
+/// Emitted (topic `mtr_reg`, logical `meter:registered`, Issue #1331) when a
+/// meter is registered, via any registration entry point (single, capacity,
+/// metadata, or batch). Topics are `(EVT_NS, mtr_reg, meter_id)`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeterRegistered {
+    pub meter_id: String,
+    pub owner: Address,
+}
+
+/// Emitted (topic `payment`, logical `payment:received`, Issue #1331) when a
+/// payment is applied to a meter. Topics are `(EVT_NS, payment, meter_id)`.
+/// `new_expiry` is the meter's `expires_at` after the payment
+/// (`u64::MAX` for usage-based plans, which have no time expiry).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaymentReceived {
+    pub meter_id: String,
+    pub payer: Address,
+    pub token_address: Address,
+    pub amount: i128,
+    pub plan: PaymentPlan,
+    pub new_expiry: u64,
+    pub memo: Option<String>,
+}
+
+/// Emitted (topic `usg_upd`, logical `usage:updated`, Issue #1331) when usage
+/// is recorded for a meter. Topics are `(EVT_NS, usg_upd, meter_id)`.
+/// `remaining_balance` is the meter's tracked balance immediately after this
+/// usage deduction (before any auto top-up it may trigger).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageUpdated {
+    pub meter_id: String,
+    pub units_consumed: u64,
+    pub cost: i128,
+    pub remaining_balance: i128,
+}
+
+/// Emitted (topic `mtr_migr`, logical `meter:migrated`, Issue #1331) when a
+/// migration entry point actually upgrades a meter's stored schema.
+/// Topics are `(EVT_NS, mtr_migr, meter_id)`. Idempotent calls on an
+/// already-current meter emit nothing.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeterMigrated {
+    pub meter_id: String,
+    pub from_version: u32,
+    pub to_version: u32,
+}
 /// Emitted (topic `emrg_stop`) when `emergency_stop_all` deactivates every
 /// currently-active meter in one call.
 #[contracttype]
@@ -1210,6 +1320,11 @@ fn limit_period_start(period: &LimitPeriod, now: u64) -> u64 {
     (now / duration) * duration
 }
 
+/// Default page size for `get_all_meters` when `limit == 0` (Issue #1325).
+pub const GET_ALL_METERS_DEFAULT_LIMIT: u32 = 50;
+/// Hard cap on a single `get_all_meters` page, matching the cap that
+/// `get_all_meters_paginated` has always applied.
+pub const GET_ALL_METERS_MAX_LIMIT: u32 = 100;
 #[contractimpl]
 impl SolarGridContract {
     /// Deployment-time constructor.
@@ -1369,6 +1484,7 @@ impl SolarGridContract {
             opened_at: now,
             dispute_deadline: 0,
             dispute_secs: dispute_secs.unwrap_or(DEFAULT_CHANNEL_DISPUTE_SECS),
+            dispute_timeout_ledgers: 0,
             challenged_by: None,
             challenge_reason: None,
         };
@@ -1403,6 +1519,15 @@ impl SolarGridContract {
             (EVT_NS, symbol_short!("ch_open"), id),
             (payer, payee, deposit),
         );
+        Ok(id)
+    }
+
+    pub fn open_channel_with_timeout(env: Env, payer: Address, payee: Address, deposit: i128, dispute_timeout_ledgers: u64) -> Result<u64, ContractError> {
+        if dispute_timeout_ledgers < MIN_DISPUTE_TIMEOUT_LEDGERS || dispute_timeout_ledgers > MAX_DISPUTE_TIMEOUT_LEDGERS { return Err(ContractError::InvalidConfiguration); }
+        let id = Self::open_channel(env.clone(), payer, payee, deposit, Some(dispute_timeout_ledgers))?;
+        let mut channel: Channel = env.storage().persistent().get(&DataKey::Channel(id)).unwrap();
+        channel.dispute_timeout_ledgers = dispute_timeout_ledgers;
+        env.storage().persistent().set(&DataKey::Channel(id), &channel);
         Ok(id)
     }
 
@@ -1478,7 +1603,11 @@ impl SolarGridContract {
 
         let now = env.ledger().timestamp();
         channel.status = ChannelStatus::Closing;
-        channel.dispute_deadline = now.saturating_add(channel.dispute_secs);
+        channel.dispute_deadline = if channel.dispute_timeout_ledgers > 0 {
+            (env.ledger().sequence() as u64).saturating_add(channel.dispute_timeout_ledgers)
+        } else {
+            now.saturating_add(channel.dispute_secs)
+        };
         env.storage()
             .persistent()
             .set(&DataKey::Channel(channel_id), &channel);
@@ -1509,7 +1638,12 @@ impl SolarGridContract {
         if channel.status != ChannelStatus::Closing {
             return Err(ContractError::ChannelNotInDispute);
         }
-        if env.ledger().timestamp() > channel.dispute_deadline {
+        let dispute_elapsed = if channel.dispute_timeout_ledgers > 0 {
+            (env.ledger().sequence() as u64) > channel.dispute_deadline
+        } else {
+            env.ledger().timestamp() > channel.dispute_deadline
+        };
+        if dispute_elapsed {
             return Err(ContractError::ChannelDisputePeriodElapsed);
         }
         if challenger != channel.payer && challenger != channel.payee {
@@ -1576,7 +1710,12 @@ impl SolarGridContract {
         if channel.status != ChannelStatus::Closing {
             return Err(ContractError::ChannelNotOpen);
         }
-        if env.ledger().timestamp() < channel.dispute_deadline {
+        let dispute_active = if channel.dispute_timeout_ledgers > 0 {
+            (env.ledger().sequence() as u64) < channel.dispute_deadline
+        } else {
+            env.ledger().timestamp() < channel.dispute_deadline
+        };
+        if dispute_active {
             return Err(ContractError::ChannelDisputePeriodActive);
         }
         Self::settle_channel_internal(&env, channel)
@@ -1738,8 +1877,10 @@ impl SolarGridContract {
             .set(&METER_COUNT, &(count.saturating_add(1)));
 
         // ── INTERACTIONS — emit event after state is fully committed ─────────
-        env.events()
-            .publish((EVT_NS, symbol_short!("mtr_reg"), meter_id), owner);
+        env.events().publish(
+            (EVT_NS, symbol_short!("mtr_reg"), meter_id.clone()),
+            MeterRegistered { meter_id, owner },
+        );
         Ok(())
     }
 
@@ -1913,7 +2054,10 @@ impl SolarGridContract {
 
             env.events().publish(
                 (EVT_NS, symbol_short!("mtr_reg"), meter_id.clone()),
-                owner.clone(),
+                MeterRegistered {
+                    meter_id: meter_id.clone(),
+                    owner: owner.clone(),
+                },
             );
             results.push_back(BatchRegisterResult {
                 meter_id: meter_id.clone(),
@@ -2215,72 +2359,83 @@ impl SolarGridContract {
         Ok(())
     }
 
-    /// Get all registered meters (admin only).
-    /// Returns all Meter structs across the entire contract.
-    /// Used by provider dashboard to display all active meters.
-    pub fn get_all_meters(env: Env) -> Result<Vec<Meter>, ContractError> {
-        Self::require_admin(&env)?;
+    /// Shared paging logic for `get_all_meters` / `get_all_meters_paginated`.
+    /// Caller must have already performed the admin check. Only the meter-ID
+    /// list entry is read -- no per-meter persistent entries are touched --
+    /// so a page stays well inside Soroban read-entry limits no matter how
+    /// many meters are registered (Issue #1325).
+    fn meter_ids_page(env: &Env, offset: u32, limit: u32) -> (Vec<String>, bool) {
+        // limit == 0 means "use the default page size" (50); anything above
+        // the cap is clamped to 100 rather than rejected, as before.
+        let effective_limit = if limit == 0 {
+            GET_ALL_METERS_DEFAULT_LIMIT
+        } else {
+            limit.min(GET_ALL_METERS_MAX_LIMIT)
+        };
+
         let meter_ids: Vec<String> = env
             .storage()
             .instance()
             .get(&METER_LIST)
-            .unwrap_or_else(|| vec![&env]);
-        let mut meters: Vec<Meter> = vec![&env];
-        for meter_id in meter_ids.iter() {
-            let key = DataKey::Meter(meter_id.clone());
-            if let Some(meter) = env.storage().persistent().get(&key) {
-                meters.push_back(meter);
+            .unwrap_or_else(|| vec![env]);
+        let total = meter_ids.len();
+
+        if offset >= total {
+            return (vec![env], false);
+        }
+
+        // saturating_add: offset may be near u32::MAX on a huge registry.
+        let end = offset.saturating_add(effective_limit).min(total);
+        let mut page: Vec<String> = vec![env];
+        for i in offset..end {
+            if let Some(meter_id) = meter_ids.get(i) {
+                page.push_back(meter_id);
             }
         }
-        Ok(meters)
+        (page, end < total)
     }
 
-    /// Get a paginated slice of all registered meters (admin only).
-    /// Returns meter IDs for a given page using offset and limit.
-    /// This is required for mainnet deployments with thousands of meters,
-    /// as get_all_meters would exceed Soroban read entry limits.
+    /// Get a page of registered meter IDs (admin only, Issue #1325).
+    ///
+    /// BREAKING CHANGE: this used to take no arguments and return every
+    /// `Meter` struct in one call, which exceeds Soroban read-entry limits
+    /// once thousands of meters are registered. It now returns one page of
+    /// meter IDs; fetch each meter's fields with `get_meter(meter_id)`.
     ///
     /// # Parameters
     /// - `offset`: Starting position in the meter list (0-indexed)
-    /// - `limit`: Maximum number of meter IDs to return (capped at 100)
+    /// - `limit`: Maximum number of meter IDs to return. `0` selects the
+    ///   default page size of 50; values above 100 are capped at 100.
     ///
     /// # Returns
-    /// A Vec of meter ID Strings for the requested page.
-    /// Empty Vec when offset exceeds total meter count.
+    /// `(meter_ids, has_more)` where `has_more` is true when another page
+    /// exists after this one. An offset at or beyond the meter count (or an
+    /// empty registry) returns `(empty vec, false)`. To enumerate every
+    /// meter, start at offset 0 and advance by the page length while
+    /// `has_more` is true.
+    pub fn get_all_meters(
+        env: Env,
+        offset: u32,
+        limit: u32,
+    ) -> Result<(Vec<String>, bool), ContractError> {
+        Self::require_admin(&env)?;
+        Ok(Self::meter_ids_page(&env, offset, limit))
+    }
+
+    /// Get a paginated slice of all registered meter IDs (admin only).
+    ///
+    /// Retained for existing callers; identical paging to `get_all_meters`
+    /// (including the default-50 / cap-100 limit handling) but without the
+    /// `has_more` flag -- a short page (fewer IDs than `limit`) or an empty
+    /// page marks the end. New code should prefer `get_all_meters`, whose
+    /// `has_more` also handles a final page that is exactly full.
     pub fn get_all_meters_paginated(
         env: Env,
         offset: u32,
         limit: u32,
     ) -> Result<Vec<String>, ContractError> {
         Self::require_admin(&env)?;
-
-        // Cap limit at 100 to prevent single-call overruns
-        let effective_limit = limit.min(100);
-
-        let meter_ids: Vec<String> = env
-            .storage()
-            .instance()
-            .get(&METER_LIST)
-            .unwrap_or_else(|| vec![&env]);
-
-        let total = meter_ids.len();
-
-        // Return empty Vec if offset exceeds meter count
-        if offset >= total {
-            return Ok(vec![&env]);
-        }
-
-        let start = offset as usize;
-        let end = ((offset + effective_limit).min(total)) as usize;
-
-        let mut page: Vec<String> = vec![&env];
-        for i in start..end {
-            if let Some(meter_id) = meter_ids.get(i as u32) {
-                page.push_back(meter_id);
-            }
-        }
-
-        Ok(page)
+        Ok(Self::meter_ids_page(&env, offset, limit).0)
     }
 
     /// Add an address to the meter-owner allowlist.
@@ -2572,7 +2727,8 @@ impl SolarGridContract {
     /// at MAX_MEMO_LEN bytes; pass `None` to omit it (Issue #766).
     ///
     /// Emits:
-    /// - `payment_received { meter_id, payer, amount, plan, memo }`
+    /// - `payment:received` (topic `payment`) with a [`PaymentReceived`]
+    ///   payload `{ meter_id, payer, token_address, amount, plan, new_expiry, memo }`
     /// - `meter_activated  { meter_id }` (always, since payment activates the meter)
     pub fn make_payment(
         env: Env,
@@ -2711,10 +2867,18 @@ impl SolarGridContract {
         let token_client = token::Client::new(&env, &token_address);
         token_client.transfer(&payer, env.current_contract_address(), &amount);
 
-        // payment_received
+        // payment:received (Issue #1331)
         env.events().publish(
             (EVT_NS, symbol_short!("payment"), meter_id.clone()),
-            (payer, token_address, amount, plan.clone(), memo),
+            PaymentReceived {
+                meter_id: meter_id.clone(),
+                payer,
+                token_address,
+                amount,
+                plan: plan.clone(),
+                new_expiry: expires_at,
+                memo,
+            },
         );
         // plan_changed — emitted whenever a payment switches the meter's active plan,
         // so off-chain services can track plan migrations (e.g. Daily -> Weekly).
@@ -3159,7 +3323,8 @@ impl SolarGridContract {
     /// The delegate must have been previously authorized via `add_delegate`.
     ///
     /// Emits same events as `make_payment`:
-    /// - `payment_received { meter_id, payer (delegate), amount, plan, memo }`
+    /// - `payment:received` (topic `payment`) with a [`PaymentReceived`]
+    ///   payload whose `payer` is the delegate
     /// - `meter_activated { meter_id }`
     pub fn make_delegated_payment(
         env: Env,
@@ -3249,10 +3414,18 @@ impl SolarGridContract {
         let token_client = token::Client::new(&env, &token_address);
         token_client.transfer(&delegate, env.current_contract_address(), &amount);
 
-        // payment_received - payer is the delegate
+        // payment:received (Issue #1331) - payer is the delegate
         env.events().publish(
             (EVT_NS, symbol_short!("payment"), meter_id.clone()),
-            (delegate, token_address, amount, plan.clone(), memo),
+            PaymentReceived {
+                meter_id: meter_id.clone(),
+                payer: delegate,
+                token_address,
+                amount,
+                plan: plan.clone(),
+                new_expiry: expires_at,
+                memo,
+            },
         );
 
         // plan_changed
@@ -3899,7 +4072,8 @@ impl SolarGridContract {
     /// Deducts cost from balance; deactivates meter if balance runs out.
     ///
     /// Emits:
-    /// - `usage_updated    { meter_id, units, cost }`
+    /// - `usage:updated` (topic `usg_upd`) with a [`UsageUpdated`] payload
+    ///   `{ meter_id, units_consumed, cost, remaining_balance }`
     /// - `meter_deactivated { meter_id }` (only when balance hits zero)
     pub fn update_usage(
         env: Env,
@@ -3938,16 +4112,28 @@ impl SolarGridContract {
         if matches!(outcome, UsageOutcome::ConsumptionLimitReached) {
             return Ok(());
         }
+        // Balance immediately after this usage deduction, captured before a
+        // possible auto top-up changes it again (Issue #1331).
+        let remaining_balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MeterBalance(meter_id.clone()))
+            .unwrap_or(0);
 
         // Auto top-up is best-effort for meters that have not opted in. A
         // configured meter uses its token allowance when its post-usage
         // balance is below the owner's threshold.
         let _ = Self::trigger_auto_topup(env.clone(), meter_id.clone());
 
-        // usage_updated
+        // usage:updated (Issue #1331)
         env.events().publish(
             (EVT_NS, symbol_short!("usg_upd"), meter_id.clone()),
-            (units, cost),
+            UsageUpdated {
+                meter_id: meter_id.clone(),
+                units_consumed: units,
+                cost,
+                remaining_balance,
+            },
         );
         // meter_deactivated event is emitted directly inside apply_usage if deactivated
         Ok(())
@@ -4266,7 +4452,13 @@ impl SolarGridContract {
     ///
     /// # Guards
     /// - Caller must be the contract admin.
-    /// - Maximum batch size: 50 (matches `batch_update_usage`).
+    /// - Maximum batch size: [`MAX_BATCH_SIZE`] (40) meter IDs. Batches
+    ///   above ~50 exceed the Soroban instruction limit and fail with
+    ///   resource exhaustion (Issue #1330), so larger requests are rejected
+    ///   up front with [`ContractError::BatchTooLarge`] instead. This
+    ///   contract cannot split a call across transactions — callers must
+    ///   chunk larger ID lists into sub-batches of at most
+    ///   [`MAX_BATCH_SIZE`] and submit one transaction per sub-batch.
     ///
     /// # Emits
     /// - `mtr_deact` for each meter successfully deactivated.
@@ -4279,7 +4471,7 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "batch_deactivate_meters", "contract")?;
 
         let len = meter_ids.len();
-        if len > 50 {
+        if len > MAX_BATCH_SIZE {
             return Err(ContractError::BatchTooLarge);
         }
 
@@ -4346,7 +4538,8 @@ impl SolarGridContract {
         })
     }
 
-    /// Admin-only: alias for batch_deactivate_meters (#811).
+    /// Admin-only: alias for `batch_deactivate_meters` (#811). Same
+    /// [`MAX_BATCH_SIZE`] (40) per-transaction cap applies (Issue #1330).
     pub fn batch_deactivate(
         env: Env,
         meter_ids: Vec<String>,
@@ -5032,6 +5225,7 @@ impl SolarGridContract {
     pub fn migrate_meter_v4(env: Env, meter_id: String) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
         Self::require_admin(&env)?;
+        Self::migrate_meter_entry(&env, &meter_id)?;
         Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
         Ok(())
     }
@@ -5040,7 +5234,51 @@ impl SolarGridContract {
     pub fn migrate_meter_v5(env: Env, meter_id: String) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
         Self::require_admin(&env)?;
-        Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
+        Self::migrate_meter_entry(&env, &meter_id)
+    }
+
+    /// Schema version of the meter entry as currently stored, read from the
+    /// raw field map so legacy layouts decode safely. The v0 layout has no
+    /// `version` field and reports 0.
+    fn stored_meter_version(env: &Env, key: &DataKey) -> Result<u32, ContractError> {
+        let raw: Val = env
+            .storage()
+            .persistent()
+            .get(key)
+            .ok_or(ContractError::MeterNotFound)?;
+        let fields =
+            Map::<Symbol, Val>::try_from_val(env, &raw).map_err(|_| ContractError::MeterNotFound)?;
+        match fields.get(Symbol::new(env, "version")) {
+            Some(v) => u32::try_from_val(env, &v).map_err(|_| ContractError::MeterNotFound),
+            None => Ok(0),
+        }
+    }
+
+    /// Upgrade a meter entry to the current schema (via the read-through
+    /// migration in `get_meter_or_error`) and, only if the stored schema
+    /// actually changed, emit `meter:migrated` (topic `mtr_migr`, Issue
+    /// #1331) with the real from/to versions. Note every migration entry
+    /// point upgrades straight to the current schema, so `to_version` is the
+    /// current version rather than the entry point's nominal target.
+    /// Idempotent on an already-current meter: no state change, no event.
+    fn migrate_meter_entry(env: &Env, meter_id: &String) -> Result<(), ContractError> {
+        let key = DataKey::Meter(meter_id.clone());
+        let from_version = Self::stored_meter_version(env, &key)?;
+        let meter = Self::get_meter_or_error(env, &key)?;
+        let to_version = meter.version;
+        if from_version != to_version {
+            env.storage()
+                .persistent()
+                .set(&DataKey::MeterSchemaVer(meter_id.clone()), &to_version);
+            env.events().publish(
+                (EVT_NS, symbol_short!("mtr_migr"), meter_id.clone()),
+                MeterMigrated {
+                    meter_id: meter_id.clone(),
+                    from_version,
+                    to_version,
+                },
+            );
+        }
         Ok(())
     }
     pub fn set_installation_date(env: Env, meter_id: String, installed_at: u64) -> Result<(), ContractError> {
@@ -5110,6 +5348,7 @@ impl SolarGridContract {
         }
         record.total_bucket_volume = record.total_bucket_volume.saturating_add(bucket);
         record.last_payment_at = now;
+        record.last_activity_ledger = env.ledger().sequence();
 
         let entry = ReputationPayment {
             timestamp: now,
@@ -5129,7 +5368,7 @@ impl SolarGridContract {
         record.history.push_back(entry);
 
         env.storage().persistent().set(&key, &record);
-        let score = Self::compute_reputation_score(&record, now);
+        let score = Self::decayed_reputation_score(&record, Self::compute_reputation_score(&record, now), env.ledger().sequence());
         env.events().publish(
             (EVT_NS, symbol_short!("rep_pay"), subject),
             (record.payment_count, score),
@@ -5146,7 +5385,7 @@ impl SolarGridContract {
             .get(&key)
             .ok_or(ContractError::ReputationNotFound)?;
         let now = env.ledger().timestamp();
-        let score = Self::compute_reputation_score(&record, now);
+        let score = Self::decayed_reputation_score(&record, Self::compute_reputation_score(&record, now), env.ledger().sequence());
         Ok(ReputationScore {
             score,
             payment_count: record.payment_count,
@@ -5221,6 +5460,12 @@ impl SolarGridContract {
         final_score.min(100) as u32
     }
 
+    fn decayed_reputation_score(record: &ReputationRecord, base_score: u32, current_ledger: u32) -> u32 {
+        let elapsed = (current_ledger as u64).saturating_sub(record.last_activity_ledger);
+        let decay = (elapsed / 1_000).saturating_mul(DECAY_RATE_PER_1000_LEDGERS as u64) as u32;
+        base_score.saturating_sub(decay).max(if record.payment_count > 0 { MINIMUM_SCORE } else { 0 })
+    }
+
     /// Round `amount` down to a coarse power-of-ten bucket so exact payment
     /// amounts are never persisted on-chain.
     fn bucket_amount(amount: i128) -> i128 {
@@ -5241,6 +5486,7 @@ impl SolarGridContract {
                 on_time_count: 0,
                 total_bucket_volume: 0,
                 last_payment_at: 0,
+                last_activity_ledger: 0,
                 first_payment_at: 0,
                 history: Vec::new(env),
             })
@@ -5360,9 +5606,19 @@ impl SolarGridContract {
                     total_units = total_units.saturating_add(units);
                     total_cost = total_cost.saturating_add(cost);
 
+                    let remaining_balance: i128 = env
+                        .storage()
+                        .persistent()
+                        .get(&DataKey::MeterBalance(meter_id.clone()))
+                        .unwrap_or(0);
                     env.events().publish(
                         (EVT_NS, symbol_short!("usg_upd"), meter_id.clone()),
-                        (units, cost),
+                        UsageUpdated {
+                            meter_id: meter_id.clone(),
+                            units_consumed: units,
+                            cost,
+                            remaining_balance,
+                        },
                     );
                     // meter_deactivated event is emitted directly inside apply_usage if deactivated
                 }
@@ -6117,6 +6373,8 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "migrate_meter", "contract")?;
         // Idempotent: current-schema meters are returned unchanged, legacy
         // layouts are upgraded and persisted by the read-through migration.
+        // Emits `meter:migrated` (topic `mtr_migr`) only on an actual upgrade.
+        Self::migrate_meter_entry(&env, &meter_id)?;
         Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
         Ok(())
     }
@@ -6127,8 +6385,8 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "migrate_meter_to_v2", "contract")?;
         // Idempotent: current-schema meters are returned unchanged, legacy
         // layouts are upgraded and persisted by the read-through migration.
-        Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
-        Ok(())
+        // Emits `meter:migrated` (topic `mtr_migr`) only on an actual upgrade.
+        Self::migrate_meter_entry(&env, &meter_id)
     }
 
     /// Migrate a pre-emergency-contact v2 meter to the current v6 schema.
@@ -6138,6 +6396,8 @@ impl SolarGridContract {
         Self::require_admin_action(&env, "migrate_meter_to_v3", "contract")?;
         // Idempotent: current-schema meters are returned unchanged, legacy
         // layouts are upgraded and persisted by the read-through migration.
+        // Emits `meter:migrated` (topic `mtr_migr`) only on an actual upgrade.
+        Self::migrate_meter_entry(&env, &meter_id)?;
         Self::get_meter_or_error(&env, &DataKey::Meter(meter_id))?;
         Ok(())
     }
@@ -6276,6 +6536,27 @@ impl SolarGridContract {
         quantum_crypto::is_migrated(&env, owner)
     }
 
+    /// Issue #1327: set the ledger after which classical-only signatures
+    /// are rejected. Admin-only.
+    pub fn set_migration_deadline(env: Env, migration_deadline: u64) -> Result<(), ContractError> {
+        Self::require_not_paused(&env)?;
+        Self::require_admin_action(&env, "set_migration_deadline", "contract")?;
+        quantum_crypto::set_migration_deadline(&env, migration_deadline);
+        Ok(())
+    }
+
+    /// Issue #1327: current migration deadline ledger (0 = unset).
+    pub fn get_migration_deadline(env: Env) -> u64 {
+        quantum_crypto::get_migration_deadline(&env)
+    }
+
+    /// Issue #1327: quantum-migration status incl. percentage migrated.
+    pub fn get_quantum_migration_status(
+        env: Env,
+        total_meters: u64,
+    ) -> quantum_crypto::QuantumMigrationStatus {
+        quantum_crypto::migration_status(&env, total_meters)
+    }
     // ── Issue #1068: Energy commons management ───────────────────────────────
 
     /// Define a shared community energy resource and its boundaries.
@@ -6580,6 +6861,23 @@ mod tests {
             .collect()
     }
 
+    /// Data payload of the first `(EVT_NS, action, meter_id)` event in the
+    /// most recent invocation, if any (Issue #1331 structured events).
+    fn find_event_data(env: &Env, action: Symbol, meter_id: &String) -> Option<Val> {
+        events_as_tuples(env, &env.events().all())
+            .into_iter()
+            .find(|(_, topics, _)| {
+                topics.len() >= 3
+                    && topics.get(0).map(|v| sym_eq(env, &v, EVT_NS)).unwrap_or(false)
+                    && topics.get(1).map(|v| sym_eq(env, &v, action)).unwrap_or(false)
+                    && topics
+                        .get(2)
+                        .map(|v| String::try_from_val(env, &v).ok().as_ref() == Some(meter_id))
+                        .unwrap_or(false)
+            })
+            .map(|(_, _, data)| data)
+    }
+
     fn setup() -> (Env, SolarGridContractClient<'static>, Address) {
         let env = Env::default();
         env.mock_all_auths();
@@ -6873,12 +7171,228 @@ mod tests {
         );
     }
 
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
     #[test]
     fn test_initialize_second_call_returns_already_initialized() {
         let (_env, client, admin, token_address) = setup_with_token();
         assert_eq!(
             client.try_initialize(&admin, &token_address),
             Err(Ok(ContractError::AlreadyInitialized))
+        );
+    }
+
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
         );
     }
 
@@ -6894,6 +7408,114 @@ mod tests {
         );
     }
 
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
     #[test]
     fn test_make_payment_negative_amount_returns_typed_error() {
         let (env, client, _admin, _token_address) = setup_with_token();
@@ -6903,6 +7525,114 @@ mod tests {
         assert_eq!(
             client.try_make_payment(&meter_id, &user, &-1_i128, &PaymentPlan::Daily, &None),
             Err(Ok(ContractError::InvalidAmount))
+        );
+    }
+
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
         );
     }
 
@@ -7322,6 +8052,66 @@ mod tests {
                         .unwrap_or(false)
             });
         assert!(found, "meter registered event not emitted");
+        // Structured payload (Issue #1331): meter_id + owner.
+        let data = find_event_data(&env, symbol_short!("mtr_reg"), &meter_id)
+            .expect("mtr_reg payload");
+        assert_eq!(
+            MeterRegistered::try_from_val(&env, &data).unwrap(),
+            MeterRegistered { meter_id: meter_id.clone(), owner: user }
+        );
+    }
+
+    #[test]
+    fn test_admin_transfer_propose_accept_and_emit_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let proposed_admin = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_address = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        let contract_id = env.register(SolarGridContract, (admin.clone(), token_address));
+        let client = SolarGridContractClient::new(&env, &contract_id);
+
+        client.propose_admin_transfer(&proposed_admin);
+        let proposal: AdminTransferProposal = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::AdminTransferProposal)
+                .unwrap()
+        });
+        assert_eq!(proposal.proposed_admin, proposed_admin);
+        assert_eq!(proposal.expires_at, env.ledger().timestamp() + ADMIN_TRANSFER_TTL);
+
+        client.accept_admin_transfer();
+        let all_events = env.events().all();
+        let stored_admin: Address = env.as_contract(&contract_id, || {
+            env.storage().instance().get(&ADMIN).unwrap()
+        });
+        assert_eq!(stored_admin, proposed_admin);
+
+        let emitted = events_as_tuples(&env, &all_events).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && topics.get(0).map(|v| sym_eq(&env, &v, EVT_NS)).unwrap_or(false)
+                && topics
+                    .get(1)
+                    .map(|v| Symbol::try_from_val(&env, &v).ok() == Some(Symbol::new(&env, "AdminTransferred")))
+                    .unwrap_or(false)
+        });
+        assert!(emitted, "AdminTransferred event not emitted: {:?}", all_events.events());
+    }
+
+    #[test]
+    fn test_admin_transfer_expires_after_seven_days() {
+        let (env, client, _admin) = setup();
+        let proposed_admin = Address::generate(&env);
+        client.propose_admin_transfer(&proposed_admin);
+        env.ledger().set_timestamp(ADMIN_TRANSFER_TTL);
+        assert_eq!(
+            client.try_accept_admin_transfer(),
+            Err(Ok(ContractError::ProposalExpired))
+        );
     }
 
     #[test]
@@ -7431,6 +8221,16 @@ mod tests {
             });
         assert!(has_pmt, "payment event not emitted");
         assert!(has_actv, "mtr_actv event not emitted");
+        // Structured payload (Issue #1331): amount, plan and new_expiry.
+        let data = find_event_data(&env, symbol_short!("payment"), &meter_id)
+            .expect("payment payload");
+        let payload = PaymentReceived::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.meter_id, meter_id);
+        assert_eq!(payload.payer, user);
+        assert_eq!(payload.amount, 1_000_000_i128);
+        assert_eq!(payload.plan, PaymentPlan::Daily);
+        assert_eq!(payload.new_expiry, client.get_meter(&meter_id).expires_at);
+        assert!(payload.new_expiry > env.ledger().timestamp());
     }
 
     #[test]
@@ -7485,6 +8285,88 @@ mod tests {
             });
         assert!(has_usg, "usage event not emitted");
         assert!(has_deact, "mtr_deact event not emitted on balance drain");
+        // Structured payload (Issue #1331): units consumed + remaining balance.
+        let data = find_event_data(&env, symbol_short!("usg_upd"), &meter_id)
+            .expect("usg_upd payload");
+        assert_eq!(
+            UsageUpdated::try_from_val(&env, &data).unwrap(),
+            UsageUpdated {
+                meter_id: meter_id.clone(),
+                units_consumed: 10,
+                cost: 500,
+                remaining_balance: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn test_event_batch_register_and_batch_usage_structured_payloads() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        setup_oracle(&env, &client);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "EV_BATCH");
+        client.allowlist_add(&user);
+        client.batch_register_meters(&vec![&env, (meter_id.clone(), user.clone())]);
+        let data = find_event_data(&env, symbol_short!("mtr_reg"), &meter_id)
+            .expect("batch mtr_reg payload");
+        assert_eq!(
+            MeterRegistered::try_from_val(&env, &data).unwrap(),
+            MeterRegistered { meter_id: meter_id.clone(), owner: user.clone() }
+        );
+
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        token_admin_client.mint(&user, &1_000_i128);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::UsageBased, &None);
+        client.batch_update_usage(&vec![&env, (meter_id.clone(), 3_u64, 250_i128)]);
+        let data = find_event_data(&env, symbol_short!("usg_upd"), &meter_id)
+            .expect("batch usg_upd payload");
+        assert_eq!(
+            UsageUpdated::try_from_val(&env, &data).unwrap(),
+            UsageUpdated {
+                meter_id: meter_id.clone(),
+                units_consumed: 3,
+                cost: 250,
+                remaining_balance: 750,
+            }
+        );
+    }
+
+    #[test]
+    fn test_event_meter_migrated_emitted_only_on_actual_upgrade() {
+        let (env, client, _admin) = setup();
+        let meter_id = String::from_str(&env, "EV_MIG");
+        let owner = Address::generate(&env);
+        // v0 legacy entry (no version field) written directly to storage.
+        let legacy = LegacyMeter {
+            owner,
+            active: true,
+            balance: 5_000_i128,
+            units_used: 42,
+            plan: PaymentPlan::UsageBased,
+            last_payment: 1_000,
+            expires_at: u64::MAX,
+        };
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Meter(meter_id.clone()), &legacy);
+        });
+
+        client.migrate_meter(&meter_id);
+        let data = find_event_data(&env, symbol_short!("mtr_migr"), &meter_id)
+            .expect("mtr_migr payload");
+        let payload = MeterMigrated::try_from_val(&env, &data).unwrap();
+        assert_eq!(payload.meter_id, meter_id);
+        assert_eq!(payload.from_version, 0);
+        assert_eq!(payload.to_version, client.get_meter(&meter_id).version);
+        assert!(payload.to_version > payload.from_version);
+
+        // Idempotent re-migration of a current-schema meter emits nothing.
+        client.migrate_meter(&meter_id);
+        assert!(
+            find_event_data(&env, symbol_short!("mtr_migr"), &meter_id).is_none(),
+            "mtr_migr must not be emitted when no upgrade happens"
+        );
     }
 
     #[test]
@@ -7607,7 +8489,8 @@ mod tests {
         }
     }
 
-    /// get_all_meters returns all registered meters across all owners.
+    /// get_all_meters returns a page of meter IDs across all owners
+    /// (Issue #1325: paginated IDs + has_more, no longer Vec<Meter>).
     #[test]
     fn test_get_all_meters_returns_all_registered() {
         let (env, client, _admin) = setup();
@@ -7634,12 +8517,91 @@ mod tests {
             client.register_meter(id, owner);
         }
 
-        let all_meters = client.get_all_meters();
+        // Default page (limit 0 -> 50) covers all 11 meters, so has_more
+        // is false and the IDs come back in registration order.
+        let (all_meters, has_more) = client.get_all_meters(&0_u32, &0_u32);
         assert_eq!(all_meters.len(), 11);
-        for meter in all_meters.iter() {
-            assert!(!meter.active);
-            assert_eq!(meter.units_used, 0);
+        assert!(!has_more);
+        for (i, meter_id) in all_meters.iter().enumerate() {
+            assert_eq!(meter_id, ids[i].clone());
         }
+    }
+
+    /// Issue #1325: has_more is true on first/middle pages, false on the
+    /// last page, and an empty page (offset at/beyond the end, or an empty
+    /// registry) returns ([], false). limit 0 selects the default of 50
+    /// and an over-large limit is capped, not rejected.
+    #[test]
+    fn test_get_all_meters_pagination_has_more_semantics() {
+        let (env, client, _admin) = setup();
+
+        // Empty registry: empty page, no more.
+        let (page, has_more) = client.get_all_meters(&0_u32, &50_u32);
+        assert_eq!(page.len(), 0);
+        assert!(!has_more);
+
+        let user = Address::generate(&env);
+        let ids = [
+            String::from_str(&env, "PGM_1"),
+            String::from_str(&env, "PGM_2"),
+            String::from_str(&env, "PGM_3"),
+            String::from_str(&env, "PGM_4"),
+            String::from_str(&env, "PGM_5"),
+            String::from_str(&env, "PGM_6"),
+            String::from_str(&env, "PGM_7"),
+        ];
+        client.allowlist_add(&user);
+        for id in ids.iter() {
+            client.register_meter(id, &user);
+        }
+
+        // First page.
+        let (page, has_more) = client.get_all_meters(&0_u32, &3_u32);
+        assert_eq!(page.len(), 3);
+        assert!(has_more);
+        assert_eq!(page.get(0), Some(ids[0].clone()));
+        assert_eq!(page.get(2), Some(ids[2].clone()));
+
+        // Middle page.
+        let (page, has_more) = client.get_all_meters(&3_u32, &3_u32);
+        assert_eq!(page.len(), 3);
+        assert!(has_more);
+        assert_eq!(page.get(0), Some(ids[3].clone()));
+
+        // Last page: partial, has_more false.
+        let (page, has_more) = client.get_all_meters(&6_u32, &3_u32);
+        assert_eq!(page.len(), 1);
+        assert!(!has_more);
+        assert_eq!(page.get(0), Some(ids[6].clone()));
+
+        // Exactly-full final page: has_more must still be false (this is
+        // why callers should not infer the end from a short page alone).
+        let (page, has_more) = client.get_all_meters(&4_u32, &3_u32);
+        assert_eq!(page.len(), 3);
+        assert!(!has_more);
+
+        // Offset exactly at / beyond the end: empty page, has_more false.
+        let (page, has_more) = client.get_all_meters(&7_u32, &3_u32);
+        assert_eq!(page.len(), 0);
+        assert!(!has_more);
+        let (page, has_more) = client.get_all_meters(&9999_u32, &50_u32);
+        assert_eq!(page.len(), 0);
+        assert!(!has_more);
+
+        // limit 0 -> default page size (50): everything in one page.
+        let (page, has_more) = client.get_all_meters(&0_u32, &0_u32);
+        assert_eq!(page.len(), 7);
+        assert!(!has_more);
+
+        // Over-large limit is capped at 100, not an error.
+        let (page, has_more) = client.get_all_meters(&0_u32, &10_000_u32);
+        assert_eq!(page.len(), 7);
+        assert!(!has_more);
+
+        // get_all_meters_paginated still works and agrees with the page.
+        let legacy_page = client.get_all_meters_paginated(&3_u32, &3_u32);
+        assert_eq!(legacy_page.len(), 3);
+        assert_eq!(legacy_page.get(0), Some(ids[3].clone()));
     }
 
     /// get_all_meters_paginated returns first page of meter IDs.
@@ -9077,8 +10039,9 @@ mod tests {
             client.register_meter(meter_id, &user);
         }
 
-        let all_meters = client.get_all_meters();
+        let (all_meters, has_more) = client.get_all_meters(&0_u32, &50_u32);
         assert_eq!(all_meters.len(), 12);
+        assert!(!has_more);
     }
 
     #[test]
@@ -10625,6 +11588,114 @@ mod tests {
         );
         client.set_consumption_limit(&meter_id, &100_i128, &LimitPeriod::Monthly);
         assert_eq!(client.get_meter(&meter_id).limit_period, LimitPeriod::Monthly);
+    }
+
+    // ── Issue #965: prepaid bundle packages ──────────────────────────────────
+
+    #[test]
+    fn test_create_bundle_and_get_bundle() {
+        let (_env, client, _admin) = setup();
+        let id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        assert_eq!(id, 0);
+        let bundle = client.get_bundle(&id);
+        assert_eq!(bundle.kwh_amount, 100);
+        assert_eq!(bundle.price, 5_000);
+        assert_eq!(bundle.discount_percent, 10);
+        assert_eq!(bundle.expiry_days, 30);
+    }
+
+    #[test]
+    fn test_create_bundle_validates_inputs() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_create_bundle(&0_u64, &5_000_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &0_i128, &10_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &101_u32, &30_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+        assert_eq!(
+            client.try_create_bundle(&100_u64, &5_000_i128, &10_u32, &0_u64),
+            Err(Ok(ContractError::InvalidBundle))
+        );
+    }
+
+    #[test]
+    fn test_get_bundle_unknown_id_errors() {
+        let (_env, client, _admin) = setup();
+        assert_eq!(
+            client.try_get_bundle(&42_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
+    }
+
+    #[test]
+    fn test_purchase_bundle_credits_separate_balance_and_emits_event() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_M1");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&100_u64, &5_000_i128, &10_u32, &30_u64);
+        token_admin_client.mint(&user, &5_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+
+        assert_eq!(token_client.balance(&user), 0);
+        assert_eq!(client.get_bundle_balance(&meter_id), 100);
+        // Regular balance is untouched by bundle purchases.
+        assert_eq!(client.get_meter_balance(&meter_id), 0);
+
+        let found = events_as_tuples(&env, &env.events().all()).iter().any(|(_, topics, _)| {
+            topics.len() >= 2
+                && sym_eq(&env, &topics.get(0).unwrap(), EVT_NS)
+                && sym_eq(
+                    &env,
+                    &topics.get(1).unwrap(),
+                    Symbol::new(&env, "BundlePurchased"),
+                )
+        });
+        assert!(found, "BundlePurchased event not emitted");
+    }
+
+    #[test]
+    fn test_bundle_balance_expires_after_expiry_days() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_EXP");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+
+        let bundle_id = client.create_bundle(&50_u64, &1_000_i128, &5_u32, &7_u64);
+        token_admin_client.mint(&user, &1_000_i128);
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+        client.purchase_bundle(&meter_id, &user, &bundle_id);
+        assert_eq!(client.get_bundle_balance(&meter_id), 50);
+
+        env.ledger().with_mut(|li| li.timestamp = 1_000 + 7 * SECONDS_PER_DAY);
+        assert_eq!(client.get_bundle_balance(&meter_id), 0);
+    }
+
+    #[test]
+    fn test_purchase_bundle_unknown_id_errors() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "BND_UNK");
+        allowlist_and_register(&client, meter_id.clone(), &user);
+        token_admin_client.mint(&user, &1_000_i128);
+        assert_eq!(
+            client.try_purchase_bundle(&meter_id, &user, &99_u64),
+            Err(Ok(ContractError::BundleNotFound))
+        );
     }
 }
 

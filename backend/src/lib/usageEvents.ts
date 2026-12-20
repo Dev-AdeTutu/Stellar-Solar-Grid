@@ -22,6 +22,9 @@ const RETRY_INTERVAL_MS = Number(
 );
 const MAX_RETRY_ATTEMPTS = Number(process.env.MAX_RETRY_ATTEMPTS ?? 5);
 const MAX_RETRIES = MAX_RETRY_ATTEMPTS;
+const BUFFERED_USAGE_RETRY_INTERVAL_MS = Number(
+  process.env.BUFFERED_USAGE_RETRY_INTERVAL_MS ?? 1_000,
+);
 
 // ── #1045: state channels for off-chain usage micro-transactions ────────────
 //
@@ -532,8 +535,34 @@ const pool = new SqlitePool({
   max: Number(process.env.USAGE_EVENTS_POOL_MAX ?? 10),
   idleTimeout: Number(process.env.SQLITE_POOL_IDLE_TIMEOUT_MS ?? 30_000),
   acquireTimeout: Number(process.env.SQLITE_POOL_ACQUIRE_TIMEOUT_MS ?? 10_000),
+  busyTimeout: Number(process.env.SQLITE_BUSY_TIMEOUT_MS ?? 5_000),
   onOpen: applyUsageEventSchema,
 });
+
+type BufferedUsageEvent = { input: CreateUsageEventInput; bufferedAt: string };
+const bufferedUsageEvents: BufferedUsageEvent[] = [];
+let bufferedUsageRetryTimer: NodeJS.Timeout | undefined;
+let bufferedUsageFlushInFlight = false;
+
+function isTransientSqliteWriteError(error: unknown): boolean {
+  const candidate = error as { code?: unknown; message?: unknown } | null;
+  const code = typeof candidate?.code === "string" ? candidate.code : "";
+  const message = typeof candidate?.message === "string" ? candidate.message : String(error);
+  return (
+    code.startsWith("SQLITE_BUSY") ||
+    code.startsWith("SQLITE_LOCKED") ||
+    /database is (?:locked|busy)|SQLITE_(?:BUSY|LOCKED)/i.test(message)
+  );
+}
+
+function scheduleBufferedUsageRetry(): void {
+  if (bufferedUsageRetryTimer || bufferedUsageEvents.length === 0) return;
+  bufferedUsageRetryTimer = setTimeout(() => {
+    bufferedUsageRetryTimer = undefined;
+    void flushBufferedUsageEvents();
+  }, BUFFERED_USAGE_RETRY_INTERVAL_MS);
+  bufferedUsageRetryTimer.unref?.();
+}
 
 function applyUsageEventSchema(database: Database): void {
   database.exec(`
@@ -652,9 +681,18 @@ export function initUsageEventStore() {
 
 /** Close the usage-event store during graceful application shutdown. */
 export function closeUsageEventStore(): void {
+  if (bufferedUsageEvents.length > 0) {
+    logger.error("Closing usage-event store with unpersisted in-memory events", {
+      queuedCount: bufferedUsageEvents.length,
+    });
+  }
   if (retryTimer) {
     clearInterval(retryTimer);
     retryTimer = undefined;
+  }
+  if (bufferedUsageRetryTimer) {
+    clearTimeout(bufferedUsageRetryTimer);
+    bufferedUsageRetryTimer = undefined;
   }
   if (channelSettlementTimer) {
     clearInterval(channelSettlementTimer);
@@ -908,6 +946,26 @@ export function getUsageHistory(
   };
 }
 
+export function getSubmittedUsageTotalsSince(since: string, meterIds?: readonly string[]): { totalUnits: number; eventCount: number } {
+  if (meterIds !== undefined && meterIds.length === 0) return { totalUnits: 0, eventCount: 0 };
+  if (meterIds === undefined) {
+    const row = db().prepare("SELECT COALESCE(SUM(units), 0) AS total_units, COUNT(*) AS event_count FROM usage_events WHERE status = 'submitted' AND received_at >= ?").get(since) as { total_units: number; event_count: number };
+    return { totalUnits: Number(row.total_units ?? 0), eventCount: Number(row.event_count ?? 0) };
+  }
+
+  let totalUnits = 0;
+  let eventCount = 0;
+  // Keep below SQLite's common 999-parameter limit for large meter fleets.
+  for (let offset = 0; offset < meterIds.length; offset += 500) {
+    const batch = meterIds.slice(offset, offset + 500);
+    const placeholders = batch.map(() => "?").join(",");
+    const row = db().prepare(`SELECT COALESCE(SUM(units), 0) AS total_units, COUNT(*) AS event_count FROM usage_events WHERE status = 'submitted' AND received_at >= ? AND meter_id IN (${placeholders})`).get(since, ...batch) as { total_units: number; event_count: number };
+    totalUnits += Number(row.total_units ?? 0);
+    eventCount += Number(row.event_count ?? 0);
+  }
+  return { totalUnits, eventCount };
+}
+
 export type HourlyUsageSample = { timestamp: string; energyKwh: number };
 
 /** Hourly usage totals in kWh; source events store energy in milli-kWh. */
@@ -965,12 +1023,91 @@ export function getEnergyMix(meterId: string, since = "1970-01-01T00:00:00.000Z"
     percentages, hasData: row.total > 0 };
 }
 
-export async function persistAndSubmitUsageEvent(input: CreateUsageEventInput) {
-  const event = recordUsageEvent(input);
+export function getBufferedUsageEventCount(): number {
+  return bufferedUsageEvents.length;
+}
+
+/**
+ * Retry usage events whose initial SQLite write failed under transient WAL
+ * contention. The original input stays in memory until a row is created;
+ * once persisted, the normal durable retry worker owns any submit retry.
+ */
+export async function flushBufferedUsageEvents(): Promise<number> {
+  if (bufferedUsageFlushInFlight || bufferedUsageEvents.length === 0) return 0;
+  bufferedUsageFlushInFlight = true;
+  let persistedCount = 0;
+  try {
+    while (bufferedUsageEvents.length > 0) {
+      const buffered = bufferedUsageEvents[0]!;
+      let event: UsageEventRecord;
+      try {
+        event = recordUsageEvent(buffered.input);
+      } catch (error) {
+        logger.error("Buffered usage event replay failed; retaining it for retry", {
+          meterId: buffered.input.meterId,
+          bufferedAt: buffered.bufferedAt,
+          queuedCount: bufferedUsageEvents.length,
+          err: error,
+        });
+        break;
+      }
+
+      // The event row is now durable. If submission fails, leave it to the
+      // existing DB-backed retry worker rather than re-inserting the reading.
+      bufferedUsageEvents.shift();
+      persistedCount++;
+      try {
+        await submitUsageEvent(event.id);
+      } catch (error) {
+        logger.error("Buffered usage event was persisted but submission failed", {
+          eventId: event.id,
+          meterId: event.meter_id,
+          err: error,
+        });
+      }
+    }
+  } finally {
+    bufferedUsageFlushInFlight = false;
+    if (bufferedUsageEvents.length > 0) {
+      scheduleBufferedUsageRetry();
+    } else if (bufferedUsageRetryTimer) {
+      clearTimeout(bufferedUsageRetryTimer);
+      bufferedUsageRetryTimer = undefined;
+    }
+  }
+  return persistedCount;
+}
+
+export async function persistAndSubmitUsageEvent(
+  input: CreateUsageEventInput,
+): Promise<UsageEventRecord | null> {
+  let event: UsageEventRecord;
+  try {
+    event = recordUsageEvent(input);
+  } catch (error) {
+    if (!isTransientSqliteWriteError(error)) {
+      logger.error("Failed to persist usage event", { meterId: input.meterId, err: error });
+      throw error;
+    }
+    bufferedUsageEvents.push({ input: { ...input }, bufferedAt: new Date().toISOString() });
+    logger.error("SQLite write path is blocked; usage event buffered in memory for replay", {
+      meterId: input.meterId,
+      sourceTopic: input.sourceTopic ?? null,
+      queuedCount: bufferedUsageEvents.length,
+      err: error,
+    });
+    scheduleBufferedUsageRetry();
+    return null;
+  }
   try {
     await submitUsageEvent(event.id);
-  } catch {
-    // Keep the persisted record for the retry worker.
+  } catch (error) {
+    // Keep the persisted record for the retry worker and make the failure visible.
+    logger.error("Usage event persisted but immediate submission failed", {
+      eventId: event.id,
+      meterId: input.meterId,
+      err: error,
+    });
   }
   return getUsageEventById(event.id)!;
 }

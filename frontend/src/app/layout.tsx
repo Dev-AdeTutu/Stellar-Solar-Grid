@@ -32,6 +32,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               try {
                 const saved = localStorage.getItem('theme') || 'dark';
                 document.documentElement.setAttribute('data-theme', saved);
+                if (saved === 'dark') {
+                  document.documentElement.classList.add('dark');
+                } else {
+                  document.documentElement.classList.remove('dark');
+                }
               } catch (e) {}
             `,
           }}

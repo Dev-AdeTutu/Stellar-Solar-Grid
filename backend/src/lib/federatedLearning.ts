@@ -58,6 +58,101 @@ const DEFAULT_DELTA = 1e-5;
 const MIN_PARTICIPANTS = 2;
 
 // ---------------------------------------------------------------------------
+// Differential privacy configuration (env-configurable)
+// ---------------------------------------------------------------------------
+
+function parseEnvFloat(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseEnvBool(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
+}
+
+export interface DifferentialPrivacyConfig {
+  enabled: boolean;
+  clipNorm: number;
+  noiseMultiplier: number;
+  batchSize: number;
+}
+
+export function getDifferentialPrivacyConfig(): DifferentialPrivacyConfig {
+  return {
+    enabled: parseEnvBool('DP_ENABLED', false),
+    clipNorm: parseEnvFloat('CLIP_NORM', 1.0),
+    noiseMultiplier: parseEnvFloat('DP_NOISE_MULTIPLIER', 1.0),
+    batchSize: parseEnvFloat('batch_size', 1.0),
+  };
+}
+
+/**
+ * Compute the Gaussian noise standard deviation for a given DP config:
+ * sigma = CLIP_NORM * DP_NOISE_MULTIPLIER / batch_size
+ */
+export function computeNoiseSigma(config: DifferentialPrivacyConfig): number {
+  const batchSize = config.batchSize > 0 ? config.batchSize : 1;
+  return (config.clipNorm * config.noiseMultiplier) / batchSize;
+}
+
+/**
+ * Clip a weight update so that its L2 norm does not exceed clipNorm.
+ * Returns a new ModelWeights object (input is not mutated).
+ */
+export function clipWeights(weights: ModelWeights, clipNorm: number): ModelWeights {
+  const norm = weightsNorm(weights);
+  if (norm <= clipNorm || norm === 0) {
+    return cloneWeights(weights);
+  }
+  const scale = clipNorm / norm;
+  const out: ModelWeights = {};
+  for (const layer of Object.keys(weights)) {
+    out[layer] = weights[layer].map((v) => v * scale);
+  }
+  return out;
+}
+
+/**
+ * Draw a standard normal sample using the Box-Muller transform.
+ */
+function sampleStandardNormal(): number {
+  let u1 = 0;
+  let u2 = 0;
+  while (u1 === 0) u1 = crypto.randomBytes(4).readUInt32BE(0) / 0x100000000;
+  u2 = crypto.randomBytes(4).readUInt32BE(0) / 0x100000000;
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+/**
+ * Add Gaussian noise N(0, sigma^2) to every element of the weights.
+ */
+export function addGaussianNoise(weights: ModelWeights, sigma: number): ModelWeights {
+  const out: ModelWeights = {};
+  for (const layer of Object.keys(weights)) {
+    out[layer] = weights[layer].map((v) => v + sampleStandardNormal() * sigma);
+  }
+  return out;
+}
+
+/**
+ * Apply differential privacy (clip + Gaussian noise) to a model update.
+ * No-op when DP is disabled.
+ */
+export function applyDifferentialPrivacy(
+  weights: ModelWeights,
+  config: DifferentialPrivacyConfig = getDifferentialPrivacyConfig(),
+): ModelWeights {
+  if (!config.enabled) return weights;
+  const clipped = clipWeights(weights, config.clipNorm);
+  const sigma = computeNoiseSigma(config);
+  return addGaussianNoise(clipped, sigma);
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -352,6 +447,23 @@ export async function submitUpdate(update: ModelUpdate): Promise<void> {
     });
   }
 
+  // Apply differential privacy (clip + Gaussian noise) before submission when enabled.
+  const dpConfig = getDifferentialPrivacyConfig();
+  const submittedWeights = applyDifferentialPrivacy(update.weights, dpConfig);
+  if (dpConfig.enabled) {
+    logger.debug(
+      {
+        roundId: update.roundId,
+        meterId: update.meterId,
+        clipNorm: dpConfig.clipNorm,
+        noiseMultiplier: dpConfig.noiseMultiplier,
+        batchSize: dpConfig.batchSize,
+        sigma: computeNoiseSigma(dpConfig),
+      },
+      'Applied differential privacy noise to model update',
+    );
+  }
+
   await prisma.federatedModelUpdate.upsert({
     where: {
       roundId_meterId: {
@@ -362,7 +474,7 @@ export async function submitUpdate(update: ModelUpdate): Promise<void> {
     create: {
       roundId: update.roundId,
       meterId: update.meterId,
-      weights: update.weights as any,
+      weights: submittedWeights as any,
       sampleCount: update.sampleCount,
       loss: update.loss ?? null,
       accuracy: update.accuracy ?? null,
@@ -370,7 +482,7 @@ export async function submitUpdate(update: ModelUpdate): Promise<void> {
       maskSeed: update.maskSeed ?? null,
     },
     update: {
-      weights: update.weights as any,
+      weights: submittedWeights as any,
       sampleCount: update.sampleCount,
       loss: update.loss ?? null,
       accuracy: update.accuracy ?? null,
@@ -517,6 +629,24 @@ export async function aggregateRound(roundId: string): Promise<AggregationResult
       totalSamples: result.totalSamples,
     },
   });
+
+  const dpConfig = getDifferentialPrivacyConfig();
+  if (dpConfig.enabled) {
+    const sigma = computeNoiseSigma(dpConfig);
+    const roundEpsilon = computeRoundEpsilon(dpConfig.clipNorm, sigma);
+    const budget = await getPrivacyBudget();
+    logger.info(
+      {
+        roundId,
+        epsilon: roundEpsilon,
+        delta: budget.delta,
+        spentEpsilon: budget.spentEpsilon,
+        remainingEpsilon: budget.remainingEpsilon,
+        sigma,
+      },
+      'Differential privacy budget consumed for aggregation round',
+    );
+  }
 
   logger.info(
     {

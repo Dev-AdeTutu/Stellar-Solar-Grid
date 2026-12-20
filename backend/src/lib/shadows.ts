@@ -7,6 +7,8 @@
  * delta to push. Conflicts are resolved per key using versioned timestamps.
  */
 
+import { recordMeterEventSafely } from "./meterEvents.js";
+
 export type ShadowState = Record<string, unknown>;
 export type ConflictStrategy = "desired_wins" | "reported_wins" | "latest_wins";
 
@@ -145,11 +147,17 @@ export function syncOnConnect(meterId: string, now = Date.now()) {
   s.lastSeenAt = new Date(now).toISOString();
   const d = delta(meterId);
   log(meterId, { at: s.lastSeenAt, source: "sync", changes: d, note: `${Object.keys(d).length} pending key(s) pushed` });
+  recordMeterEventSafely({ meterId, eventType: "shadow_flush", dedupeKey: `shadow-flush:${meterId}:${s.version}`, createdAt: s.lastSeenAt, payload: { version: s.version, flushedKeys: Object.keys(d) } });
   return { meterId, delta: d, version: s.version };
 }
 
 export function markOffline(meterId: string): void {
   getShadow(meterId).online = false;
+}
+
+/** Meter IDs that currently have a shadow (used by the twin divergence monitor, #1309). */
+export function listShadowMeterIds(): string[] {
+  return [...shadows.keys()];
 }
 
 export function getHistory(meterId: string, limit = 100): ShadowHistoryEntry[] {

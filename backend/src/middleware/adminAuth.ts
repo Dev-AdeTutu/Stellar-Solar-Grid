@@ -4,8 +4,12 @@ import rateLimit from 'express-rate-limit';
 import { logger } from '../lib/logger.js';
 import { auditLog, buildAuditEntry } from '../lib/audit.js';
 import { hasTwoFactor } from '../lib/twoFactor.js';
+import { recordAdminAudit } from '../lib/auditTrail.js';
+import { getActiveAdminKeys } from '../lib/adminKeys.js';
 
-const ADMIN_API_KEY = process.env.ADMIN_API_KEY;
+function activeAdminKeys(): string[] {
+  return getActiveAdminKeys();
+}
 
 /**
  * #530 — Dedicated rate-limiter scoped exclusively to *failed* admin-auth
@@ -44,8 +48,9 @@ export const adminFailureLimiter = rateLimit({
 
 function hasValidSessionToken(req: Request): boolean {
   const auth = req.headers.authorization;
-  if (!auth?.startsWith('Bearer ') || !ADMIN_API_KEY) return false;
-  const jwtSecret = process.env.JWT_SECRET ?? ADMIN_API_KEY;
+  const keys = activeAdminKeys();
+  if (!auth?.startsWith('Bearer ') || keys.length === 0) return false;
+  const jwtSecret = process.env.JWT_SECRET ?? keys[0];
   try {
     // Issue #598: expiration must always be enforced here. `ignoreExpiration`
     // is explicitly set to `false` (rather than just omitted) so a future
@@ -64,6 +69,24 @@ function hasValidSessionToken(req: Request): boolean {
   }
 }
 
+function getSessionRole(req: Request): string | null {
+  const auth = req.headers.authorization;
+  const keys = activeAdminKeys();
+  if (!auth?.startsWith('Bearer ') || keys.length === 0) return null;
+  const jwtSecret = process.env.JWT_SECRET ?? keys[0];
+  try {
+    const payload = jwt.verify(auth.slice(7), jwtSecret, {
+      algorithms: ['HS256'],
+      ignoreExpiration: false,
+    });
+    if (typeof payload !== 'object' || typeof payload.role !== 'string') return null;
+    if (payload.role === 'admin' && hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin') && payload.mfa !== true) return null;
+    return payload.role;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * requireAdminKey — verifies the request carries a valid admin credential.
  *
@@ -75,18 +98,37 @@ function hasValidSessionToken(req: Request): boolean {
  * subsequent requests receive 429 until the window resets.
  */
 export function requireAdminKey(req: Request, res: Response, next: NextFunction) {
-  if (!ADMIN_API_KEY) {
+  const keys = activeAdminKeys();
+  if (keys.length === 0) {
     logger.error('ADMIN_API_KEY not set — rejecting admin request');
     return res.status(503).json({ error: 'Server misconfiguration', code: 'MISCONFIGURED' });
   }
 
   const provided = req.headers['x-admin-key'];
-  if (hasValidSessionToken(req) || (provided === ADMIN_API_KEY && !hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin'))) {
+  if (hasValidSessionToken(req) || (typeof provided === 'string' && keys.includes(provided) && !hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin'))) {
     // Successful auth — skip the failure limiter entirely
     auditLog(buildAuditEntry(req));
+    recordAdminAudit({ actor: process.env.ADMIN_ID ?? 'admin', action: 'admin.request.authorized', resource_type: req.baseUrl || 'admin', resource_id: req.path, diff: JSON.stringify({ method: req.method }), ip: req.ip ?? null, user_agent: req.get('user-agent') ?? null });
     return next();
   }
 
   auditLog(buildAuditEntry(req));
+  recordAdminAudit({ actor: 'anonymous', action: 'admin.request.denied', resource_type: req.baseUrl || 'admin', resource_id: req.path, diff: JSON.stringify({ method: req.method }), ip: req.ip ?? null, user_agent: req.get('user-agent') ?? null });
   return res.status(401).json({ error: 'Unauthorized', code: hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin') ? 'MFA_REQUIRED' : 'UNAUTHORIZED' });
+}
+
+/** Permit trusted admin/ops session roles or the configured admin key. */
+export function requireAdminOrOps(req: Request, res: Response, next: NextFunction) {
+  const userRole = (req as Request & { user?: { role?: unknown } }).user?.role;
+  const provided = req.headers['x-admin-key'];
+  const hasAdminKey = Boolean(typeof provided === 'string' && activeAdminKeys().includes(provided) && !hasTwoFactor(process.env.ADMIN_ID ?? 'default-admin'));
+  const role = hasAdminKey ? 'admin' : typeof userRole === 'string' ? userRole : getSessionRole(req);
+
+  if (role === 'admin' || role === 'ops') {
+    auditLog(buildAuditEntry(req));
+    return next();
+  }
+  auditLog(buildAuditEntry(req));
+  if (!role) return res.status(401).json({ error: 'Unauthorized', code: 'UNAUTHORIZED' });
+  return res.status(403).json({ error: 'Admin or ops role required', code: 'FORBIDDEN' });
 }

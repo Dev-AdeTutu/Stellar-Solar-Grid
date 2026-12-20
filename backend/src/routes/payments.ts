@@ -13,6 +13,7 @@ import { recordRevenueEvent } from "../lib/revenueStore.js";
 import { emailTrade } from "../lib/billing.js";
 import { sendSurveyEmail } from "../lib/surveys.js";
 import { getMeterBillingEmail } from "../lib/meters.js";
+import { recordMeterEventSafely } from "../lib/meterEvents.js";
 
 const PUBLIC_APP_URL = process.env.PUBLIC_APP_URL ?? "http://localhost:5173";
 
@@ -127,10 +128,12 @@ paymentsRouter.post(
       StellarSdk.nativeToScVal(payer, { type: "address" }),
       memoScVal,
     ]);
+    recordMeterEventSafely({ meterId, eventType: "payment", dedupeKey: `payment:${hash}`, payload: { transactionHash: hash, amount: String(amount), payer } });
     saveReceipt({
       paymentId: hash,
       amount,
       meterId,
+      plan: "Daily",
       date: new Date().toISOString(),
       transactionHash: hash,
     });
@@ -149,7 +152,7 @@ paymentsRouter.post(
         const balance = await getMeterBalance(meterId);
         const plan = await getMeterPlan(meterId);
 
-        await emailTrade({ meterId, payer, amountXlm: stroopsToXlm(amount), transactionHash: hash });
+        await emailTrade({ meterId, payer, amountXlm: stroopsToXlm(amount), transactionHash: hash, plan });
 
         // Issue #994: trigger a satisfaction survey email after a successful
         // payment. Failures here must never affect the payment response.
