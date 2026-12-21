@@ -28,6 +28,9 @@ jest.mock("@/store/walletStore", () => {
   return { useWalletStore: () => wallet };
 });
 
+// axe on full pages is slow, especially when the whole suite runs in parallel.
+jest.setTimeout(30_000);
+
 (useOffline as jest.MockedFunction<typeof useOffline>).mockReturnValue(false);
 
 async function seriousViolations(container: Element) {

@@ -3,12 +3,16 @@ import UserDashboardPage from "@/app/dashboard/user/page";
 import { I18nProvider } from "@/components/I18nProvider";
 
 jest.mock("@/components/Navbar", () => () => null);
-jest.mock("@/components/ToastProvider", () => ({
-  useToast: () => ({ showToast: jest.fn() }),
-}));
-jest.mock("@/store/walletStore", () => ({
-  useWalletStore: () => ({ address: null, connect: jest.fn() }),
-}));
+// Stable references: the dashboard's effects depend on these, so a fresh
+// function per render would re-run them forever.
+jest.mock("@/components/ToastProvider", () => {
+  const toast = { showToast: jest.fn() };
+  return { useToast: () => toast };
+});
+jest.mock("@/store/walletStore", () => {
+  const wallet = { address: null, connect: jest.fn() };
+  return { useWalletStore: () => wallet };
+});
 
 describe("UserDashboard Swahili rendering", () => {
   beforeEach(() => {
