@@ -2047,6 +2047,7 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(BigInt(Math.round(amount * 1e7)), { type: "i128" }),
         StellarSdk.nativeToScVal(planValue, { type: "symbol" }),
       ]);
+      touchMeterActivity(meterId); // #1290
       return res.json({ hash, meter_id: meterId, renewed: true });
     }),
   );
