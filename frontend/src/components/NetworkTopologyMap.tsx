@@ -408,6 +408,8 @@ export const NetworkTopologyMap: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 bg-slate-950 rounded-lg border border-slate-800 overflow-hidden relative">
           <svg
+            role="img"
+            aria-label="Network topology map of meters and their connections"
             ref={svgRef}
             viewBox={`${SVG_EXPORT_VIEWBOX.x} ${SVG_EXPORT_VIEWBOX.y} ${SVG_EXPORT_VIEWBOX.width} ${SVG_EXPORT_VIEWBOX.height}`}
             className="w-full h-[460px] cursor-grab active:cursor-grabbing"

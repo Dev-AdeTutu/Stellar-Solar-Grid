@@ -187,7 +187,7 @@ export function MeterComparison({ meters, isLoading = false }: MeterComparisonPr
           onClick={exportToCSV}
           className="px-4 py-2 rounded-lg bg-solar-accent text-gray-300 hover:bg-solar-accent/80 font-medium transition flex items-center gap-2"
         >
-          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg aria-hidden="true" focusable="false" className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2m0 0v-8m0 8l-6-4m6 4l6-4" />
           </svg>
           Export CSV

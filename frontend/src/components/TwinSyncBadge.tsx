@@ -50,13 +50,14 @@ export default function TwinSyncBadge({ meterId }: { meterId: string }) {
   if (!diff) return <span className="text-xs text-gray-500">Twin Sync…</span>;
 
   const style = STYLES[diff.status];
+  // Unknown/malformed status from the API: don't crash the meter page.
+  if (!style) return <span className="text-xs text-gray-500">Twin Sync unavailable</span>;
   const title = diff.diverged
-    ? `${diff.divergedFields.join(", ")} (${diff.divergencePct}% diverged, threshold ${diff.thresholdPct}%)`
+    ? `${(diff.divergedFields ?? []).join(", ")} (${diff.divergencePct}% diverged, threshold ${diff.thresholdPct}%)`
     : "Digital twin matches the live meter";
   return (
     <span
       title={title}
-      aria-label={`Twin Sync: ${style.label}`}
       className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-semibold ${style.className}`}
     >
       Twin Sync: {style.label}

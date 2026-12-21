@@ -573,7 +573,7 @@ function HistoryPageContent() {
 function EmptyState() {
   return (
     <div className="flex flex-col items-center justify-center py-16 px-4 text-center">
-      <svg
+      <svg aria-hidden="true" focusable="false"
         width="80"
         height="80"
         viewBox="0 0 80 80"
