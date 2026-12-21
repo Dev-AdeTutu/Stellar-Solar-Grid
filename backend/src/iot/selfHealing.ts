@@ -16,6 +16,7 @@
 
 import { logger } from '../lib/logger.js';
 import { getMqttClient, isMqttConnected } from './mqttClient.js';
+import { publishBridgeRestart } from './mqttClient.js';
 import { recordAuditEvent } from '../lib/audit.js';
 import { recordMeterEventSafely } from '../lib/meterEvents.js';
 import { getIoTBridgeHeartbeatLastSeen, isIoTBridgeStarted, restartIoTBridge } from './bridge.js';
@@ -263,6 +264,14 @@ async function handleFailedHealthCheck(check: HealthCheck): Promise<void> {
     return;
   }
 
+  // Issue #1286: escalate to on-call after MAX_RESTART_RETRIES failed restarts
+  // within the rolling window.
+  if (check.name === 'bridge_heartbeat' && attempts >= MAX_AUTO_RECOVERY_ATTEMPTS) {
+    await escalateToTechnician(check, attempts);
+    return;
+  }
+
+
   // Attempt recovery based on check type
   const action = await attemptRecovery(check);
   
@@ -343,8 +352,19 @@ async function attemptRecovery(check: HealthCheck): Promise<RecoveryAction> {
 async function attemptBridgeRestart(): Promise<RecoveryAction> {
   const timestamp = Date.now();
   try {
+    publishBridgeRestart("heartbeat_missing", timestamp);
     await restartIoTBridge();
-    return { type: "restart_service", target: "iot_bridge", timestamp, success: isIoTBridgeStarted() };
+    const success = isIoTBridgeStarted();
+    if (success) {
+      logger.info("bridge:restarted", { event: "bridge:restarted", processId: process.pid, timestamp });
+      recordAuditEvent({
+        action: "bridge:restarted",
+        userId: "system",
+        resource: "iot/bridge",
+        metadata: { event: "bridge:restarted", processId: process.pid, timestamp },
+      });
+    }
+    return { type: "restart_service", target: "iot_bridge", timestamp, success };
   } catch (error) {
     return { type: "restart_service", target: "iot_bridge", timestamp, success: false, error: error instanceof Error ? error.message : String(error) };
   }

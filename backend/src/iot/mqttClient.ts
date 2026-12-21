@@ -93,6 +93,23 @@ export function publishIslandStatus(status: {
   });
 }
 
+/**
+ * Issue #1286: publish a restart command so the bridge process can be
+ * restarted when its heartbeat is missing or stale.
+ * Topic: solargrid/system/bridge/restart
+ */
+export function publishBridgeRestart(reason: string, timestamp = Date.now()): void {
+  const mqttClient = getMqttClient();
+  const payload = JSON.stringify({ reason, timestamp });
+  mqttClient.publish('solargrid/system/bridge/restart', payload, { qos: 1 }, (err) => {
+    if (err) {
+      logger.error('Failed to publish bridge restart command', { err });
+    } else {
+      logger.info('Published bridge restart command', { reason });
+    }
+  });
+}
+
 // Issue #1042: cybersecurity threat detection hooks. The MQTT client forwards
 // inbound messages and connection events to registered threat detectors so the
 // security module can run anomaly/IDS analysis without coupling to mqtt here.
