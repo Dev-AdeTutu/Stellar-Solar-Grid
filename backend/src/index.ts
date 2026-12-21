@@ -151,7 +151,7 @@ import { startPricingScheduler } from "./lib/dynamicPricing.js";
 // Issue #696: Import idempotency cleanup for graceful shutdown
 import { _stopEvictionTimer } from "./middleware/idempotency.js";
 import { buildHealthResponse } from "./lib/health.js";
-import { isCorsOriginAllowed, parseCorsOrigins } from "./config/cors.js";
+import { buildCorsConfig, isCorsOriginAllowedByConfig } from "./config/cors.js";
 import { startTheftMonitor } from "./lib/theftDetection.js";
 import { workOrdersRouter } from "./routes/workOrders.js";
 import { surveysRouter } from "./routes/surveys.js";
@@ -218,14 +218,30 @@ const PORT = process.env.PORT ?? 3001;
 const BODY_LIMIT = process.env.REQUEST_BODY_LIMIT ?? "100kb";
 const STARTED_AT = Date.now();
 
+const corsConfig = buildCorsConfig({
+  origins: process.env.FRONTEND_ORIGINS ?? process.env.CORS_ORIGINS ?? process.env.FRONTEND_ORIGIN,
+  pattern: process.env.FRONTEND_ORIGIN_PATTERN,
+  isProduction: process.env.NODE_ENV === "production",
+  warn: (message) => logger.warn(message),
+});
+
 const app = express();
-app.use(cors({ exposedHeaders: [
+app.use(cors({
+  origin: (origin, callback) => {
+    if (isCorsOriginAllowedByConfig(origin, corsConfig)) {
+      callback(null, true);
+    } else {
+      callback(new Error(`Origin ${origin} is not allowed by CORS`));
+    }
+  },
+  exposedHeaders: [
   "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
   "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
   "X-RateLimit-Policy", "Retry-After",
   // #1384: API versioning headers
   "API-Version", "Deprecation", "Sunset", "Link",
-] }));
+  ],
+}));
 // #1384: /api/v1/* and /api/v2/* are rewritten to the /api/* routers below;
 // v1 (and the unversioned alias) get Deprecation/Sunset headers, v2 gets the
 // ISO-8601 / snake_case / {data, meta} response shape.
