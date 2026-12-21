@@ -23,6 +23,14 @@ if [ -d "$LIVE_DATA_DIR" ]; then
   done
 fi
 
+# --- #1375: MQTT dead-letter queue snapshot (separate table, not `meters`) ---
+DLQ_DB_NAME="mqtt-dlq.sqlite"
+DLQ_EXPECTED=""
+if [ -f "$LIVE_DATA_DIR/$DLQ_DB_NAME" ]; then
+  DLQ_EXPECTED="$(sqlite3 "$LIVE_DATA_DIR/$DLQ_DB_NAME" 'SELECT COUNT(*) FROM mqtt_dlq;' 2>/dev/null || echo "")"
+  echo "SNAPSHOT: $DLQ_DB_NAME mqtt_dlq=${DLQ_EXPECTED:-unreadable}" >> "$DRILL_LOG"
+fi
+
 # --- Backup ---
 BACKUP_DIR="$WORK/backups" "$(dirname "$0")/backup.sh"
 ARCHIVE="$(ls -t "$WORK"/backups/*.tar.gz | head -1)"
@@ -77,6 +85,20 @@ for db in "$RESTORE_VALIDATION_DIR"/*.db "$RESTORE_VALIDATION_DIR"/*.sqlite; do
     RESTORE_VALIDATION_OK=0
   fi
 done
+
+# --- #1375: validate the MQTT DLQ restored with its rows ---
+if [ -n "$DLQ_EXPECTED" ]; then
+  DLQ_RESTORED="$(sqlite3 "$WORK/restore/$DLQ_DB_NAME" 'SELECT COUNT(*) FROM mqtt_dlq;' 2>/dev/null || echo "")"
+  if [ -z "$DLQ_RESTORED" ]; then
+    echo "FAIL: mqtt_dlq table missing from restored $DLQ_DB_NAME" >> "$DRILL_LOG"
+    RESTORE_VALIDATION_OK=0
+  elif [ "$DLQ_RESTORED" -lt "$DLQ_EXPECTED" ]; then
+    echo "FAIL: mqtt_dlq rows lost in restore (expected>=$DLQ_EXPECTED restored=$DLQ_RESTORED)" >> "$DRILL_LOG"
+    RESTORE_VALIDATION_OK=0
+  else
+    echo "RESTORE: $DLQ_DB_NAME mqtt_dlq expected=$DLQ_EXPECTED restored=$DLQ_RESTORED" >> "$DRILL_LOG"
+  fi
+fi
 
 if [ "$RESTORE_VALIDATION_OK" -ne 1 ]; then
   cat "$DRILL_LOG"

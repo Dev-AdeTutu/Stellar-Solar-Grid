@@ -37,6 +37,7 @@ export async function makePayment(
   amountXlm: number,
   plan: "Daily" | "Weekly" | "Monthly" | "Usage",
   memo?: string,
+  nonce?: number,
 ): Promise<string> {
   const amountStroops = BigInt(Math.round(amountXlm * 10_000_000));
   // Issue #766: memo is an Option<String> on the contract side — omit
@@ -46,13 +47,37 @@ export async function makePayment(
     trimmedMemo && trimmedMemo.length > 0
       ? StellarSdk.nativeToScVal(trimmedMemo, { type: "string" })
       : StellarSdk.xdr.ScVal.scvVoid();
+  // Issue #1379: idempotency nonce. Generated once per user-initiated payment
+  // as Date.now(); callers retrying after a network timeout must pass the same
+  // nonce back so the contract rejects the duplicate with DuplicatePayment
+  // instead of charging twice.
+  const paymentNonce = nonce ?? generatePaymentNonce();
   return contractInvoke(sourceAddress, "make_payment", [
     StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
     StellarSdk.nativeToScVal(sourceAddress, { type: "address" }),
     StellarSdk.nativeToScVal(amountStroops, { type: "i128" }),
     StellarSdk.nativeToScVal(plan, { type: "symbol" }),
     memoScVal,
+    StellarSdk.nativeToScVal(BigInt(paymentNonce), { type: "u64" }),
   ]);
+}
+
+/** Issue #1379: nonce for make_payment — milliseconds since epoch. */
+export function generatePaymentNonce(): number {
+  return Date.now();
+}
+
+/**
+ * Issue #1379: last nonce the contract processed for (meter, payer); 0 if the
+ * payer never paid this meter with a nonce. Used to initialise / sanity-check
+ * client-side nonces.
+ */
+export async function getLastPaymentNonce(meterId: string, payer: string): Promise<bigint> {
+  const value = await contractQuery<bigint | number | string>("get_last_nonce", [
+    StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
+    StellarSdk.nativeToScVal(payer, { type: "address" }),
+  ]);
+  return BigInt(value ?? 0);
 }
 
 export async function publishAlgorithm(creator: string, name: string, feeXlm: number): Promise<string> {

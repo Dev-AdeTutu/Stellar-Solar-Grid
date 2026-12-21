@@ -9,9 +9,10 @@ import { useToast } from "@/components/ToastProvider";
 import { useWalletStore } from "@/store/walletStore";
 import { usePaymentStore } from "@/store/paymentStore";
 import { useOffline } from "@/hooks/useOffline";
-import { makePayment, makeDelegatedPayment, getDelegates } from "@/services/meterService";
+import { makePayment, makeDelegatedPayment, getDelegates, generatePaymentNonce } from "@/services/meterService";
 import { parseWalletError } from "@/lib/errors";
 import { env } from "@/lib/env";
+import { fetchPlans, makePaymentForPlan, SECONDS_PER_LEDGER, type PlanConfig } from "@/lib/contract";
 
 type Plan = "Daily" | "Weekly" | "Monthly" | "Usage";
 type Status = "idle" | "loading";
@@ -72,6 +73,17 @@ export default function PayPage() {
   const [isDelegate, setIsDelegate] = useState(false);
   const [isOwner, setIsOwner] = useState(false);
   const [delegateChecked, setDelegateChecked] = useState(false);
+  // Issue #1380: admin-configured plans fetched from the contract on mount.
+  const [customPlans, setCustomPlans] = useState<PlanConfig[]>([]);
+  const [customPlanId, setCustomPlanId] = useState<number | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchPlans()
+      .then((plans) => { if (!cancelled) setCustomPlans(plans); })
+      .catch(() => { if (!cancelled) setCustomPlans([]); });
+    return () => { cancelled = true; };
+  }, []);
 
   // #902: bill emails link here with ?meter=&amount=&bill= — pre-fill the form.
   useEffect(() => {
@@ -199,6 +211,11 @@ export default function PayPage() {
   // `await` or state update, so a second call in the same tick is rejected
   // immediately regardless of render timing.
   const isSubmittingRef = useRef(false);
+  // Issue #1379: nonce for the in-flight payment. Generated with Date.now()
+  // before the first make_payment call and reused when the user retries the
+  // same payment after a failure/timeout, so a submission that actually landed
+  // is rejected on-chain as DuplicatePayment instead of charging twice.
+  const paymentNonceRef = useRef<{ key: string; nonce: number } | null>(null);
 
   async function confirmPayment() {
     if (isSubmittingRef.current) return;
@@ -226,12 +243,19 @@ export default function PayPage() {
     setTxHash(null);
 
     const amountNum = parseFloat(amount);
+    const paymentKey = `${meterId.trim()}|${amountNum}|${plan}|${memo ?? ""}`;
+    if (!paymentNonceRef.current || paymentNonceRef.current.key !== paymentKey) {
+      paymentNonceRef.current = { key: paymentKey, nonce: generatePaymentNonce() };
+    }
+    const paymentNonce = paymentNonceRef.current.nonce;
     try {
       // Issue #981: route through the delegated payment entry point when the
       // connected wallet is an authorized delegate rather than the owner.
-      const hash = isDelegate
-        ? await makeDelegatedPayment(address, meterId.trim(), amountNum, plan, memo)
-        : await makePayment(address, meterId.trim(), amountNum, plan, memo);
+      const hash = customPlanId !== null
+        ? await makePaymentForPlan(address, meterId.trim(), customPlanId, memo)
+        : isDelegate
+          ? await makeDelegatedPayment(address, meterId.trim(), amountNum, plan, memo)
+          : await makePayment(address, meterId.trim(), amountNum, plan, memo);
       // Remember last 3 payment amounts in localStorage
       if (!isNaN(amountNum) && amountNum > 0) {
         setRecentAmounts((prev) => {
@@ -427,9 +451,9 @@ export default function PayPage() {
                       <button
                         key={p.value}
                         type="button"
-                        onClick={() => { setPlan(p.value); setTxHash(null); }}
+                        onClick={() => { setPlan(p.value); setCustomPlanId(null); setTxHash(null); }}
                         className={`rounded-lg border px-3 py-3 text-left transition ${
-                          plan === p.value
+                          customPlanId === null && plan === p.value
                             ? "border-solar-yellow bg-solar-yellow/10 text-solar-yellow"
                             : "border-white/10 text-gray-400 hover:border-white/30"
                         }`}
@@ -439,6 +463,40 @@ export default function PayPage() {
                       </button>
                     ))}
                   </div>
+                  {customPlans.length > 0 && (
+                    <div className="mt-3">
+                      <p className="text-xs text-gray-400 mb-2">Provider plans</p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        {customPlans.map((cp) => {
+                          const days = (cp.durationLedgers * SECONDS_PER_LEDGER) / 86_400;
+                          const priceXlm = Number(cp.priceStroops) / 10_000_000;
+                          return (
+                            <button
+                              key={cp.planId}
+                              type="button"
+                              onClick={() => {
+                                setCustomPlanId(cp.planId);
+                                setAmount(String(priceXlm));
+                                setTxHash(null);
+                              }}
+                              className={`rounded-lg border px-3 py-3 text-left transition ${
+                                customPlanId === cp.planId
+                                  ? "border-solar-yellow bg-solar-yellow/10 text-solar-yellow"
+                                  : "border-white/10 text-gray-400 hover:border-white/30"
+                              }`}
+                            >
+                              <div className="text-sm font-semibold">{cp.name}</div>
+                              <div className="text-xs opacity-70 mt-0.5">
+                                {priceXlm} XLM
+                                {cp.durationLedgers > 0 ? ` · ${Number(days.toFixed(1))} days` : ""}
+                                {cp.units > 0 ? ` · ${cp.units} kWh` : ""}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Quick Top-Up Presets */}

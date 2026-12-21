@@ -488,3 +488,24 @@ For issues or questions, contact the development team or open an issue on GitHub
 
 **Repository:** https://github.com/Dev-AdeTutu/Stellar-Solar-Grid
 **Issue:** #930
+
+## POST /forecast/generation (solar generation, #1397)
+
+Predicts hourly solar output for a panel, using OpenWeatherMap cloud cover.
+
+Request:
+
+```json
+{ "lat": 6.5, "lng": 3.4, "panel_capacity_w": 5000, "horizon_h": 24 }
+```
+
+`horizon_h` is 1 to 48 and defaults to 24. Response:
+
+```json
+{ "hours": [ { "hour": "2026-12-20T12:00:00Z", "predicted_wh": 3120.4, "p10": 2410.0, "p90": 3830.8 } ] }
+```
+
+- 400: invalid input. 503: `OWM_API_KEY` is not set. 502: the weather provider failed.
+- Irradiance is estimated from cloud cover, because the free forecast API has no irradiance field.
+- The ridge correction factor is not loaded by default (factor 1.0). Load a fitted model with `load_correction`.
+- Counter: `solargrid_generation_forecast_requests_total{status}`.

@@ -48,7 +48,7 @@ function WrongNetworkBanner({ message }: { message: string }) {
 /** Animated spinner used during the connecting handshake */
 function Spinner() {
   return (
-    <svg
+    <svg aria-hidden="true" focusable="false"
       className="h-3.5 w-3.5 animate-spin"
       viewBox="0 0 24 24"
       fill="none"

@@ -131,6 +131,23 @@ button, a {
   top: 0;
 }
 
+/* #1391 — WCAG 2.1 AA contrast in dark mode. Tailwind's gray-500/600 and
+   slate-500/600 are ~3.7:1 and ~2.3:1 against --color-bg-primary (#0d1b2a)
+   and lower still on --color-bg-card (#1c2b3a). Lift them to gray-400 /
+   slate-400 (>= 5.6:1 on both). :where() keeps specificity at a single class
+   so an explicit dark:text-* variant on the element still wins. */
+:where(.dark, [data-theme='dark']) .text-gray-500,
+:where(.dark, [data-theme='dark']) .text-gray-600 {
+  color: #9ca3af;
+}
+:where(.dark, [data-theme='dark']) .text-slate-500,
+:where(.dark, [data-theme='dark']) .text-slate-600 {
+  color: #94a3b8;
+}
+:where(.dark, [data-theme='dark']) .text-white\/50 {
+  color: rgba(255, 255, 255, 0.7);
+}
+
 /* High-contrast, clearly visible focus indicator for keyboard navigation.
    :focus-visible avoids showing the ring on mouse clicks. */
 :focus-visible {

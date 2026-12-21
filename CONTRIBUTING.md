@@ -194,6 +194,26 @@ docker compose --profile https down
 
 ---
 
+## Conventional Commits (PR titles)
+
+PR titles follow [Conventional Commits](https://www.conventionalcommits.org/), so release notes and version numbers can be generated from history.
+
+Format: `type(scope): summary`. The scope is optional.
+
+- **Types:** `feat`, `fix`, `chore`, `docs`, `refactor`, `test`, `ci`, `perf`, `revert`. A title with any other type fails the `PR title lint` check.
+- **Scopes:** `contracts`, `backend`, `frontend`, `mobile`, `ml`, `infra`, `iot`. A scope outside this list passes with a warning.
+
+Examples:
+
+- `feat(backend): add daily summary email`
+- `fix(frontend): keep the drawer open on resize`
+- `docs: explain the local HTTPS setup`
+- `ci: cache npm installs in the backend job`
+- `refactor(contracts): split vault math into a module`
+- `feat(api)!: remove the v1 webhook payload` (the `!` marks a breaking change)
+
+If the check fails, the bot comments on the PR with the reason and a link back to this section.
+
 ## Running Tests
 
 ### Smart Contract Tests

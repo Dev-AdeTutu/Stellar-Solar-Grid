@@ -28,8 +28,30 @@
 //! direct admin shortcut around governance.
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, vec, Address, Env, IntoVal, String, Symbol,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, vec,
+    Address, Env, IntoVal, String, Symbol, Vec,
 };
+
+/// Typed errors for vote delegation (liquid democracy, #1378).
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum DaoError {
+    /// The delegation would create a cycle (e.g. A -> B -> A).
+    CircularDelegation = 1,
+    /// An address cannot delegate to itself.
+    SelfDelegation = 2,
+    /// `undelegate` called by an address with no active delegation.
+    NotDelegating = 3,
+    /// A delegator cannot vote directly while its power is delegated.
+    PowerDelegated = 4,
+    /// Delegation chain exceeds MAX_DELEGATION_DEPTH.
+    DelegationTooDeep = 5,
+}
+
+/// Maximum length of a delegation chain (A -> B -> C ...). Bounds the work
+/// done when tallying transitive voting power.
+pub const MAX_DELEGATION_DEPTH: u32 = 8;
 
 /// Treasury spends strictly above this amount additionally require M-of-N
 /// TreasurySigner approval in the multisig wallet (#1329). Keep in sync
@@ -116,6 +138,10 @@ pub enum DataKey {
     Lock(Address),
     /// Address of the multisig wallet holding TreasurySigners (#1329).
     TreasuryMultisig,
+    /// Current delegatee of an address (#1378).
+    Delegate(Address),
+    /// Addresses that delegate directly to this address (#1378).
+    Delegators(Address),
 }
 
 #[contract]
@@ -379,7 +405,15 @@ impl GovernanceDaoContract {
             .unwrap_or(false);
         assert!(!already_voted, "Voter has already voted on this proposal");
 
-        let balance = Self::token_balance(env.clone(), voter.clone());
+        // Liquid democracy (#1378): a delegator's power is exercised by its
+        // delegatee, so it cannot also vote directly while delegating.
+        if Self::get_delegate(env.clone(), voter.clone()).is_some() {
+            panic_with_error!(&env, DaoError::PowerDelegated);
+        }
+        // Effective power = own tokens + tokens delegated (transitively) to
+        // the voter by addresses that have not voted on this proposal yet.
+        let mut participants: Vec<Address> = Vec::new(&env);
+        let balance = Self::collect_power(&env, proposal_id, &voter, 0, &mut participants);
         assert!(
             balance >= token_amount && token_amount > 0,
             "Insufficient governance tokens"
@@ -410,12 +444,159 @@ impl GovernanceDaoContract {
             proposal.votes_against += weight;
         }
 
+        // Mark the voter and every delegator whose power was used, so
+        // revoking a delegation afterwards cannot double count on this
+        // proposal; it only affects proposals not yet voted.
+        for participant in participants.iter() {
+            env.storage()
+                .instance()
+                .set(&DataKey::HasVoted(proposal_id, participant), &true);
+        }
         env.storage()
             .instance()
             .set(&DataKey::HasVoted(proposal_id, voter), &true);
         env.storage()
             .instance()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+    }
+
+    // ── Vote delegation / liquid democracy (#1378) ──────────────────────────
+
+    /// Delegate all of `delegator`'s voting power to `delegatee`. Replaces any
+    /// existing delegation. Rejects self-delegation and cycles.
+    pub fn delegate(env: Env, delegator: Address, delegatee: Address) {
+        delegator.require_auth();
+        if delegator == delegatee {
+            panic_with_error!(&env, DaoError::SelfDelegation);
+        }
+        // Walk the delegatee's chain; reaching the delegator means a cycle.
+        let mut cursor = delegatee.clone();
+        let mut depth: u32 = 1;
+        while let Some(next) = Self::get_delegate(env.clone(), cursor.clone()) {
+            if next == delegator {
+                panic_with_error!(&env, DaoError::CircularDelegation);
+            }
+            depth += 1;
+            if depth >= MAX_DELEGATION_DEPTH {
+                panic_with_error!(&env, DaoError::DelegationTooDeep);
+            }
+            cursor = next;
+        }
+
+        if Self::get_delegate(env.clone(), delegator.clone()).is_some() {
+            Self::remove_delegation(&env, &delegator);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::Delegate(delegator.clone()), &delegatee);
+        let mut list = Self::get_delegators(env.clone(), delegatee.clone());
+        list.push_back(delegator.clone());
+        env.storage()
+            .instance()
+            .set(&DataKey::Delegators(delegatee.clone()), &list);
+
+        env.events().publish(
+            (symbol_short!("vote"), symbol_short!("delegated")),
+            (delegator, delegatee, env.ledger().timestamp()),
+        );
+    }
+
+    /// Revoke `delegator`'s current delegation. Takes effect immediately for
+    /// every proposal the delegatee has not voted on yet.
+    pub fn undelegate(env: Env, delegator: Address) {
+        delegator.require_auth();
+        let delegatee = match Self::get_delegate(env.clone(), delegator.clone()) {
+            Some(d) => d,
+            None => panic_with_error!(&env, DaoError::NotDelegating),
+        };
+        Self::remove_delegation(&env, &delegator);
+        env.events().publish(
+            (symbol_short!("vote"), Symbol::new(&env, "undelegated")),
+            (delegator, delegatee, env.ledger().timestamp()),
+        );
+    }
+
+    /// Current delegatee of `voter`, if any.
+    pub fn get_delegate(env: Env, voter: Address) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Delegate(voter))
+    }
+
+    /// Addresses delegating directly to `voter`.
+    pub fn get_delegators(env: Env, voter: Address) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Delegators(voter))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// Effective token power of `voter`: own tokens plus every token
+    /// delegated to it directly or transitively. Zero while `voter` itself
+    /// delegates (its power counts toward its delegatee instead).
+    pub fn effective_power(env: Env, voter: Address) -> i128 {
+        if Self::get_delegate(env.clone(), voter.clone()).is_some() {
+            return 0;
+        }
+        Self::subtree_power(&env, &voter, 0)
+    }
+
+    fn subtree_power(env: &Env, voter: &Address, depth: u32) -> i128 {
+        let mut total = Self::token_balance(env.clone(), voter.clone());
+        if depth >= MAX_DELEGATION_DEPTH {
+            return total;
+        }
+        for d in Self::get_delegators(env.clone(), voter.clone()).iter() {
+            total += Self::subtree_power(env, &d, depth + 1);
+        }
+        total
+    }
+
+    /// Sum power available to `voter` on `proposal_id`, skipping addresses
+    /// that already voted on it; delegators used are appended to `used`.
+    fn collect_power(
+        env: &Env,
+        proposal_id: u64,
+        voter: &Address,
+        depth: u32,
+        used: &mut Vec<Address>,
+    ) -> i128 {
+        let voted: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::HasVoted(proposal_id, voter.clone()))
+            .unwrap_or(false);
+        let mut total = if voted {
+            0
+        } else {
+            Self::token_balance(env.clone(), voter.clone())
+        };
+        if depth > 0 && !voted {
+            used.push_back(voter.clone());
+        }
+        if depth >= MAX_DELEGATION_DEPTH {
+            return total;
+        }
+        for d in Self::get_delegators(env.clone(), voter.clone()).iter() {
+            total += Self::collect_power(env, proposal_id, &d, depth + 1, used);
+        }
+        total
+    }
+
+    fn remove_delegation(env: &Env, delegator: &Address) {
+        if let Some(old) = Self::get_delegate(env.clone(), delegator.clone()) {
+            let list = Self::get_delegators(env.clone(), old.clone());
+            let mut kept: Vec<Address> = Vec::new(env);
+            for d in list.iter() {
+                if &d != delegator {
+                    kept.push_back(d);
+                }
+            }
+            env.storage()
+                .instance()
+                .set(&DataKey::Delegators(old), &kept);
+            env.storage()
+                .instance()
+                .remove(&DataKey::Delegate(delegator.clone()));
+        }
     }
 
     /// Finalize voting and queue approved proposal into time-lock

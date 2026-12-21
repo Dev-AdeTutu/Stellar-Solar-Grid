@@ -59,7 +59,7 @@ fn make_payment_cost() {
     let (meter, owner) = fx.register("B_PAY");
     fx.mint(&owner, 1_000);
     fx.client
-        .make_payment(&meter, &owner, &1_000, &PaymentPlan::Daily, &None);
+        .make_payment(&meter, &owner, &1_000, &PaymentPlan::Daily, &None, &0u64);
     assert_within(
         &fx,
         "make_payment",
@@ -133,9 +133,9 @@ fn fee_estimate_for_repeat_payment_is_bounded() {
     // The first payment creates the balance/payer entries and pays their
     // initial rent; measure the steady-state cost of a top-up instead.
     fx.client
-        .make_payment(&meter, &owner, &1_000, &PaymentPlan::Weekly, &None);
+        .make_payment(&meter, &owner, &1_000, &PaymentPlan::Weekly, &None, &0u64);
     fx.client
-        .make_payment(&meter, &owner, &1_000, &PaymentPlan::Weekly, &None);
+        .make_payment(&meter, &owner, &1_000, &PaymentPlan::Weekly, &None, &0u64);
     let fee = fx.env.cost_estimate().fee();
     // 1 XLM = 10_000_000 stroops; a repeat top-up should stay under 0.2 XLM.
     assert!(

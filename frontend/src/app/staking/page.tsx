@@ -11,6 +11,7 @@ import { useToast } from "@/components/ToastProvider";
 import { parseWalletError } from "@/lib/errors";
 import { env } from "@/lib/env";
 import { formatXLM } from "@/lib/format";
+import AutoCompoundToggle from "@/components/AutoCompoundToggle";
 import {
   cancelUnstake,
   claimStakingRewards,
@@ -174,6 +175,8 @@ export default function StakingPage() {
                 }
               />
             </section>
+
+            <AutoCompoundToggle address={address} />
 
             <section aria-label="Actions" className="rounded-lg border border-white/10 p-4 flex flex-col gap-4">
               <label className="flex flex-col gap-1 max-w-sm">

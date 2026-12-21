@@ -525,3 +525,48 @@ export function purchaseBundle(
   ]);
 }
 
+
+// ── Issue #1380: admin-configurable payment plans ──────────────────────────
+
+/** Approximate ledger close time used to display plan durations. */
+export const SECONDS_PER_LEDGER = 5;
+
+export interface PlanConfig {
+  planId: number;
+  name: string;
+  durationLedgers: number;
+  units: number;
+  priceStroops: bigint;
+}
+
+/** Fetch every admin-configured plan from the contract, in insertion order. */
+export async function fetchPlans(): Promise<PlanConfig[]> {
+  const retval = await client.query("get_plans", []);
+  const native = StellarSdk.scValToNative(retval) as any[];
+  if (!Array.isArray(native)) return [];
+  return native.map((p) => ({
+    planId: Number(p.plan_id),
+    name: String(p.name),
+    durationLedgers: Number(p.duration_ledgers),
+    units: Number(p.units),
+    priceStroops: BigInt(p.price_stroops),
+  }));
+}
+
+/** Pay for a meter with an admin-configured plan (charged the plan price). */
+export function makePaymentForPlan(
+  sourceAddress: string,
+  meterId: string,
+  planId: number,
+  memo?: string,
+): Promise<string> {
+  const trimmedMemo = memo?.trim();
+  return contractInvoke(sourceAddress, "make_payment_for_plan", [
+    StellarSdk.nativeToScVal(meterId, { type: "symbol" }),
+    StellarSdk.nativeToScVal(sourceAddress, { type: "address" }),
+    StellarSdk.nativeToScVal(planId, { type: "u32" }),
+    trimmedMemo
+      ? StellarSdk.nativeToScVal(trimmedMemo, { type: "string" })
+      : StellarSdk.xdr.ScVal.scvVoid(),
+  ]);
+}

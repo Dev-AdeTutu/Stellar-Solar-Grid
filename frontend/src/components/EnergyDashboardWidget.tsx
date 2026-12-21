@@ -193,10 +193,6 @@ function formatEnergyValue(kwh: number): string {
   if (kwh >= 1_000) return `${(kwh / 1_000).toFixed(1)}K`;
   return kwh.toFixed(1);
 }
-  const date = new Date(timestamp);
-  if (range === "daily") return date.toLocaleDateString(undefined, { weekday: "short" });
-  return date.toLocaleTimeString(undefined, { hour: "numeric", ...(range === "5m" ? { minute: "2-digit" } : {}) });
-}
 
 const DISPATCH_LABELS: Record<VppDispatch["signal"], string> = {
   charge: "Charge",

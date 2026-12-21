@@ -16,6 +16,22 @@ into the web bundle.
 - Native Expo push registration. Low-balance alerts are delivered through the
   Expo Push Service from the backend.
 
+## Biometric Confirmation for Large Payments
+
+Payments above `EXPO_PUBLIC_BIOMETRIC_PAYMENT_THRESHOLD_UNITS` (default
+`10000` units; `BIOMETRIC_PAYMENT_THRESHOLD_UNITS` is also read at build time
+via `app.config.ts`) trigger a Face ID / Touch ID / Android biometric prompt
+before the payment is queued or handed off to the wallet. If the prompt fails
+or is cancelled the payment is aborted (no submission, no contract call) and a
+toast/alert explains why.
+
+- Toggle: Wallet tab → "Require biometrics for payments above … units".
+  The preference is stored in AsyncStorage and defaults to on.
+- Devices without biometric hardware or enrolment skip the check and the
+  toggle is disabled with an explanation; nothing crashes.
+- Gate outcomes (`passed`, `failed`, `cancelled`, `unsupported`, …) are kept
+  in a short on-device log only and are never sent to the backend.
+
 ## Local Development
 
 ```sh

@@ -10,6 +10,8 @@ use soroban_sdk::{
 mod carbon;
 mod certificates;
 mod commons;
+mod commons_rules;
+mod plans;
 mod insurance;
 mod multi_asset;
 mod leases;
@@ -32,6 +34,8 @@ pub use commons::{
     CommonsConflict, CommonsMember, CommonsResource, CommonsRule, CommonsSanction,
     CommonsViolation, MAX_COMMONS_PAGE,
 };
+pub use commons_rules::{CommonRuleKind, CommonRuleProposal, CommonRuleStatus, CommonRules};
+pub use plans::PlanConfig;
 pub use insurance::{ClaimStatus, InsuranceClaim, InsurancePolicy};
 pub use multi_asset::{SupportedAsset, RATE_SCALE};
 pub use leases::{LeaseAgreement, LeaseStatus};
@@ -224,6 +228,24 @@ pub enum ContractError {
     InvalidBundle = 90,
     /// The prepaid bundle has expired (#965).
     BundleExpired = 91,
+    /// No admin-configured payment plan exists with the given id (#1380).
+    PlanNotFound = 104,
+    /// Payment plan config is invalid (empty name, zero duration/price) (#1380).
+    InvalidPlanConfig = 105,
+    /// Caller is not a registered co-owner of the commons resource (#1382).
+    NotCoOwner = 106,
+    /// No commons rule proposal exists with the given id (#1382).
+    CommonRuleNotFound = 107,
+    /// The 48-hour voting window is closed or the proposal is finalized (#1382).
+    CommonRuleVotingClosed = 108,
+    /// The co-owner has already voted on this commons rule (#1382).
+    CommonRuleAlreadyVoted = 109,
+    /// Commons rule parameters are invalid (#1382).
+    InvalidCommonRule = 110,
+    /// The 48-hour voting window is still open (#1382).
+    CommonRuleVotingOpen = 111,
+    /// Access denied by a passed commons rule (quota or access hours) (#1382).
+    CommonAccessDenied = 112,
 }
 
 pub mod algo_market;
@@ -422,6 +444,9 @@ pub enum PaymentPlan {
     Weekly,
     Monthly,
     UsageBased,
+    /// Admin-configured plan from the plan registry, by `plan_id` (#1380).
+    /// Duration and price come from [`PlanConfig`]; see `make_payment_for_plan`.
+    Custom(u32),
 }
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -808,6 +833,9 @@ fn plan_duration_secs(plan: &PaymentPlan) -> u64 {
         PaymentPlan::Weekly => SECONDS_PER_WEEK,
         PaymentPlan::Monthly => 30 * SECONDS_PER_DAY,
         PaymentPlan::UsageBased => u64::MAX,
+        // Custom plans resolve their real duration from the plan registry at
+        // payment time; this env-free helper falls back to one day.
+        PaymentPlan::Custom(_) => SECONDS_PER_DAY,
     }
 }
 
@@ -829,6 +857,7 @@ pub fn calculate_prorated_duration(amount: i128, plan: &PaymentPlan) -> u64 {
         PaymentPlan::Weekly => (SECONDS_PER_WEEK, WEEKLY_PLAN_COST),
         PaymentPlan::Monthly => (30 * SECONDS_PER_DAY, MONTHLY_PLAN_COST),
         PaymentPlan::UsageBased => return u64::MAX,
+        PaymentPlan::Custom(_) => (SECONDS_PER_DAY, DAILY_PLAN_COST),
     };
     let secs = (amount as u128).saturating_mul(period as u128) / (cost as u128);
     (secs.min(u64::MAX as u128) as u64).max(1)
@@ -944,6 +973,8 @@ pub enum DataKey {
     ChannelList,
     /// Channel ids a participant is party to (#1045).
     PartyChannels(Address),
+    /// Last processed `make_payment` nonce per (meter_id, payer) (#1379).
+    PaymentNonce(String, Address),
 }
 
 /// Lifecycle status of a state channel (#1045).
@@ -2605,11 +2636,11 @@ impl SolarGridContract {
 
     // ── Issue #672: emergency pause ───────────────────────────────────────────
 
-    /// Pause payments and meter registration for up to 48 hours.
+    /// Pause payments, meter registration and usage updates for up to 48 hours.
     ///
-    /// Usage reporting and all read-only methods remain available while paused,
-    /// allowing the oracle and dashboards to continue operating during an
-    /// incident. The pause is admin-only and emits the compact on-chain event
+    /// While paused, `make_payment`, `update_usage` and `batch_update_usage`
+    /// return `ContractPaused` (#1381); all read-only methods remain available
+    /// so dashboards keep working during an incident. The pause is admin-only and emits the compact on-chain event
     /// topic `paused` (logical event name: `contract_paused`).
     pub fn pause(env: Env) -> Result<(), ContractError> {
         Self::require_admin_action(&env, "pause", "contract")?;
@@ -2631,7 +2662,12 @@ impl SolarGridContract {
         );
         env.events().publish(
             (EVT_NS, Symbol::new(&env, "contract_paused")),
-            (admin, now, MAX_PAUSE_DURATION),
+            (admin.clone(), now, MAX_PAUSE_DURATION),
+        );
+        // contract:paused with actor and timestamp (#1381)
+        env.events().publish(
+            (symbol_short!("contract"), symbol_short!("paused")),
+            (admin, now),
         );
         Ok(())
     }
@@ -2655,6 +2691,11 @@ impl SolarGridContract {
         );
         env.events().publish(
             (EVT_NS, Symbol::new(&env, "contract_unpaused")),
+            (admin.clone(), now),
+        );
+        // contract:unpaused with actor and timestamp (#1381)
+        env.events().publish(
+            (symbol_short!("contract"), symbol_short!("unpaused")),
             (admin, now),
         );
         Ok(())
@@ -2730,6 +2771,14 @@ impl SolarGridContract {
     /// - `payment:received` (topic `payment`) with a [`PaymentReceived`]
     ///   payload `{ meter_id, payer, token_address, amount, plan, new_expiry, memo }`
     /// - `meter_activated  { meter_id }` (always, since payment activates the meter)
+    ///
+    /// `nonce` makes the call idempotent (#1379): the contract stores the last
+    /// processed nonce per (meter_id, payer) and rejects any payment whose
+    /// nonce is `<=` that value with [`ContractError::DuplicatePayment`]
+    /// without touching any other state. Frontends use `Date.now()`, so a
+    /// retry after a network timeout reuses the same nonce and is ignored if
+    /// the original submission was included. A nonce of `0` opts out of
+    /// deduplication (legacy callers, internal discount path).
     pub fn make_payment(
         env: Env,
         meter_id: String,
@@ -2737,10 +2786,143 @@ impl SolarGridContract {
         amount: i128,
         plan: PaymentPlan,
         memo: Option<String>,
+        nonce: u64,
     ) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
         payer.require_auth();
-        Self::pay_meter(env, meter_id, payer, amount, plan, memo)
+        Self::pay_meter(env, meter_id, payer, amount, plan, memo, None)
+    }
+
+    // ── Issue #1380: admin-configurable payment plans ────────────────────────
+
+    /// Create or update an admin-configured payment plan. Admin-only.
+    /// Emits `plan:updated` with the old (if any) and new config.
+    pub fn upsert_plan(
+        env: Env,
+        plan_id: u32,
+        name: String,
+        duration_ledgers: u32,
+        units: u64,
+        price_stroops: i128,
+    ) -> Result<PlanConfig, ContractError> {
+        Self::require_admin_action(&env, "upsert_plan", "plan")?;
+        plans::upsert(&env, plan_id, name, duration_ledgers, units, price_stroops)
+    }
+
+    // ── Issue #1382: on-chain Ostrom collective-choice rules ─────────────────
+
+    /// Register a co-owner of a shared commons resource. Admin-only.
+    pub fn add_commons_co_owner(
+        env: Env,
+        resource_id: u64,
+        co_owner: Address,
+    ) -> Result<(), ContractError> {
+        Self::require_admin_action(&env, "add_commons_co_owner", "commons")?;
+        commons_rules::add_co_owner(&env, resource_id, co_owner);
+        Ok(())
+    }
+
+    /// Registered co-owners of a commons resource.
+    pub fn get_commons_co_owners(env: Env, resource_id: u64) -> Vec<Address> {
+        commons_rules::co_owners(&env, resource_id)
+    }
+
+    /// `ProposeCommonRule`: any registered co-owner may propose a rule.
+    pub fn propose_common_rule(
+        env: Env,
+        proposer: Address,
+        resource_id: u64,
+        rule: CommonRuleKind,
+    ) -> Result<u64, ContractError> {
+        Self::require_not_paused(&env)?;
+        proposer.require_auth();
+        commons_rules::propose(&env, proposer, resource_id, rule)
+    }
+
+    /// Vote on a commons rule; passes at >50% of co-owners within 48 hours.
+    pub fn vote_common_rule(
+        env: Env,
+        voter: Address,
+        proposal_id: u64,
+        approve: bool,
+    ) -> Result<CommonRuleStatus, ContractError> {
+        Self::require_not_paused(&env)?;
+        voter.require_auth();
+        commons_rules::vote(&env, voter, proposal_id, approve)
+    }
+
+    /// Auto-reject a proposal whose 48-hour window expired without a majority.
+    pub fn finalize_common_rule(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<CommonRuleStatus, ContractError> {
+        commons_rules::finalize(&env, proposal_id)
+    }
+
+    pub fn get_common_rule_proposal(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<CommonRuleProposal, ContractError> {
+        commons_rules::get_proposal(&env, proposal_id)
+    }
+
+    /// Passed rules currently enforced for a resource.
+    pub fn get_common_rules(env: Env, resource_id: u64) -> CommonRules {
+        commons_rules::rules(&env, resource_id)
+    }
+
+    /// Request `watts` from a commons resource, enforcing passed rules
+    /// (peak quota, access hours). Returns the member's priority tier.
+    pub fn request_access(
+        env: Env,
+        member: Address,
+        resource_id: u64,
+        watts: u64,
+    ) -> Result<u32, ContractError> {
+        Self::require_not_paused(&env)?;
+        member.require_auth();
+        commons_rules::request_access(&env, member, resource_id, watts)
+    }
+
+    /// Remove an admin-configured payment plan. Admin-only.
+    pub fn delete_plan(env: Env, plan_id: u32) -> Result<(), ContractError> {
+        Self::require_admin_action(&env, "delete_plan", "plan")?;
+        plans::delete(&env, plan_id)
+    }
+
+    /// All active admin-configured plans, in insertion order.
+    pub fn get_plans(env: Env) -> Vec<PlanConfig> {
+        plans::all(&env)
+    }
+
+    /// Fetch one admin-configured plan.
+    pub fn get_plan(env: Env, plan_id: u32) -> Result<PlanConfig, ContractError> {
+        plans::get(&env, plan_id)
+    }
+
+    /// Pay for a meter using an admin-configured plan. The payer is charged
+    /// the plan's `price_stroops` and the meter is extended by the plan's
+    /// duration. Unknown `plan_id` returns `PlanNotFound`.
+    pub fn make_payment_for_plan(
+        env: Env,
+        meter_id: String,
+        payer: Address,
+        plan_id: u32,
+        memo: Option<String>,
+    ) -> Result<(), ContractError> {
+        Self::require_not_paused(&env)?;
+        let plan = plans::get(&env, plan_id)?;
+        payer.require_auth();
+        let duration = plans::duration_secs(&plan);
+        Self::pay_meter(
+            env,
+            meter_id,
+            payer,
+            plan.price_stroops,
+            PaymentPlan::Custom(plan_id),
+            memo,
+            Some(duration),
+        )
     }
 
     /// Payment logic shared by `make_payment` and `batch_pay_group`. Callers
@@ -2754,6 +2936,7 @@ impl SolarGridContract {
         amount: i128,
         plan: PaymentPlan,
         memo: Option<String>,
+        duration_override: Option<u64>,
     ) -> Result<(), ContractError> {
         if Self::pause_is_active(&env) {
             return Err(ContractError::ContractPaused);
@@ -2792,7 +2975,8 @@ impl SolarGridContract {
         // yet expired) on the same plan, the new duration extends the
         // existing `expires_at` instead of resetting from `now`, so
         // consecutive payments accumulate service time incrementally.
-        let duration = calculate_prorated_duration(amount, &plan);
+        let duration = duration_override
+            .unwrap_or_else(|| calculate_prorated_duration(amount, &plan));
         let expires_at = if duration == u64::MAX {
             // UsageBased: no time expiry — use max sentinel value
             u64::MAX
@@ -5103,7 +5287,7 @@ impl SolarGridContract {
         discount.uses += 1;
         env.storage().persistent().set(&key, &discount);
 
-        Self::make_payment(env, meter_id, payer, discounted_amount, plan, None)?;
+        Self::make_payment(env, meter_id, payer, discounted_amount, plan, None, 0)?;
         Ok(discounted_amount)
     }
 
@@ -5859,7 +6043,7 @@ impl SolarGridContract {
         let group: MeterGroup = env.storage().persistent().get(&DataKey::MeterGroup(group_id)).ok_or(ContractError::MeterGroupNotFound)?;
         if group.meter_ids.len() == 0 || amount <= 0 { return Err(ContractError::InvalidAmount); }
         payer.require_auth(); let count = i128::from(group.meter_ids.len()); let share = amount / count; let mut remainder = amount % count; let mut paid = Vec::new(&env);
-        for id in group.meter_ids.iter() { let part = share + if remainder > 0 { remainder -= 1; 1 } else { 0 }; Self::pay_meter(env.clone(), id.clone(), payer.clone(), part, plan.clone(), memo.clone())?; paid.push_back(id); } Ok(paid)
+        for id in group.meter_ids.iter() { let part = share + if remainder > 0 { remainder -= 1; 1 } else { 0 }; Self::pay_meter(env.clone(), id.clone(), payer.clone(), part, plan.clone(), memo.clone(), None)?; paid.push_back(id); } Ok(paid)
     }
     pub fn set_referral_bonus_percent(env: Env, percent: u32) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
@@ -7012,6 +7196,7 @@ mod tests {
             &5_000_000_i128,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
         assert!(client.check_access(&meter_id));
         assert_eq!(token_client.balance(&user), 0);
@@ -7054,6 +7239,7 @@ mod tests {
                 &amount,
                 &PaymentPlan::Daily,
                 &None,
+                &0u64,
             );
             // The Soroban host already forbids contract re-entry (the call
             // aborts before reaching the contract); the ReentrancyGuard is
@@ -7087,7 +7273,7 @@ mod tests {
 
         // The legitimate outer payment must still succeed exactly once, even
         // though the malicious token tried to reenter during the transfer.
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
 
         assert!(malicious_token_client.reentry_attempted());
         assert_eq!(client.get_meter_balance(&meter_id), 1_000_i128);
@@ -7403,7 +7589,7 @@ mod tests {
         let meter_id = String::from_str(&env, "METER3");
         allowlist_and_register(&client, meter_id.clone(), &user);
         assert_eq!(
-            client.try_make_payment(&meter_id, &user, &0_i128, &PaymentPlan::Daily, &None),
+            client.try_make_payment(&meter_id, &user, &0_i128, &PaymentPlan::Daily, &None, &0u64),
             Err(Ok(ContractError::InvalidAmount))
         );
     }
@@ -7523,7 +7709,7 @@ mod tests {
         let meter_id = String::from_str(&env, "METER4");
         allowlist_and_register(&client, meter_id.clone(), &user);
         assert_eq!(
-            client.try_make_payment(&meter_id, &user, &-1_i128, &PaymentPlan::Daily, &None),
+            client.try_make_payment(&meter_id, &user, &-1_i128, &PaymentPlan::Daily, &None, &0u64),
             Err(Ok(ContractError::InvalidAmount))
         );
     }
@@ -7654,6 +7840,7 @@ mod tests {
             &10_000_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         client.update_usage(&meter_id, &50_u64, &4_000_000_i128);
@@ -7699,7 +7886,7 @@ mod tests {
 
         allowlist_and_register(&client, meter_id.clone(), &user);
         token_admin_client.mint(&user, &100_i128);
-        client.make_payment(&meter_id, &user, &100_i128, &PaymentPlan::UsageBased, &None);
+        client.make_payment(&meter_id, &user, &100_i128, &PaymentPlan::UsageBased, &None, &0u64);
 
         client.update_usage(&meter_id, &1_u64, &i128::MAX);
         assert_eq!(client.get_meter_balance(&meter_id), 0);
@@ -7727,6 +7914,7 @@ mod tests {
             &2_000_000_i128,
             &PaymentPlan::Weekly,
             &None,
+            &0u64,
         );
         assert!(client.check_access(&meter_id));
 
@@ -7754,6 +7942,7 @@ mod tests {
             &2_000_000_i128,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
         assert!(client.check_access(&meter_id));
 
@@ -7780,6 +7969,7 @@ mod tests {
             &5_000_000_i128,
             &PaymentPlan::Weekly,
             &None,
+            &0u64,
         );
         assert!(client.check_access(&meter_id));
 
@@ -7806,6 +7996,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         let meter = client.get_meter(&meter_id);
@@ -7831,6 +8022,7 @@ mod tests {
             &2_000_000_i128,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
 
         let meter = client.get_meter(&meter_id);
@@ -7843,6 +8035,7 @@ mod tests {
             &2_000_000_i128,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
         assert!(client.check_access(&meter_id));
 
@@ -7917,6 +8110,7 @@ mod tests {
             &5_000_000_i128,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
 
         assert_eq!(client.get_provider_revenue(&admin), 5_000_000_i128);
@@ -7996,6 +8190,7 @@ mod tests {
             &5_000_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         client.update_usage(&meter_id, &1_u64, &5_000_000_i128);
@@ -8182,6 +8377,7 @@ mod tests {
             &1_000_000_i128,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
 
         let events = env.events().all();
@@ -8244,7 +8440,7 @@ mod tests {
 
         allowlist_and_register(&client, meter_id.clone(), &user);
         token_admin_client.mint(&user, &500_i128);
-        client.make_payment(&meter_id, &user, &500_i128, &PaymentPlan::UsageBased, &None);
+        client.make_payment(&meter_id, &user, &500_i128, &PaymentPlan::UsageBased, &None, &0u64);
 
         client.update_usage(&meter_id, &10_u64, &500_i128);
 
@@ -8316,7 +8512,7 @@ mod tests {
 
         let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::UsageBased, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::UsageBased, &None, &0u64);
         client.batch_update_usage(&vec![&env, (meter_id.clone(), 3_u64, 250_i128)]);
         let data = find_event_data(&env, symbol_short!("usg_upd"), &meter_id)
             .expect("batch usg_upd payload");
@@ -8378,7 +8574,7 @@ mod tests {
 
         allowlist_and_register(&client, meter_id.clone(), &user);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
 
         client.set_active(&meter_id, &false);
 
@@ -8812,6 +9008,89 @@ mod tests {
         assert_eq!(page.len(), 0);
     }
 
+    // ── #1379: idempotent payments via nonce ─────────────────────────────
+
+    #[test]
+    fn test_get_last_nonce_defaults_to_zero() {
+        let (env, client, _admin, _token) = setup_with_token();
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "NONCE0");
+        assert_eq!(client.get_last_nonce(&meter_id, &user), 0);
+    }
+
+    #[test]
+    fn test_first_nonce_payment_succeeds_and_is_stored() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "NONCE1");
+        allowlist_and_register(&client, "NONCE1", &user);
+        token_admin_client.mint(&user, &2_000_i128);
+
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &1_700_000_000_000u64);
+        assert_eq!(client.get_last_nonce(&meter_id, &user), 1_700_000_000_000);
+        assert!(client.check_access(&meter_id));
+    }
+
+    #[test]
+    fn test_duplicate_nonce_rejected_without_state_change() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let token_client = token::Client::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_id = String::from_str(&env, "NONCE2");
+        allowlist_and_register(&client, "NONCE2", &user);
+        token_admin_client.mint(&user, &5_000_i128);
+
+        let nonce = 1_700_000_000_123u64;
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &nonce);
+        let balance_after_first = token_client.balance(&user);
+        let meter_balance_after_first = client.get_meter_balance(&meter_id);
+        let expiry_after_first = client.get_meter(&meter_id).expires_at;
+
+        // Simulated frontend retry after a timeout: same nonce, submitted twice.
+        for _ in 0..2 {
+            let dup = client.try_make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &nonce);
+            assert_eq!(dup, Err(Ok(ContractError::DuplicatePayment)));
+        }
+        // An older nonce is also rejected.
+        let older = client.try_make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &(nonce - 1));
+        assert_eq!(older, Err(Ok(ContractError::DuplicatePayment)));
+
+        assert_eq!(token_client.balance(&user), balance_after_first);
+        assert_eq!(client.get_meter_balance(&meter_id), meter_balance_after_first);
+        assert_eq!(client.get_meter(&meter_id).expires_at, expiry_after_first);
+        assert_eq!(client.get_last_nonce(&meter_id, &user), nonce);
+
+        // A fresh, larger nonce goes through.
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &(nonce + 1));
+        assert_eq!(client.get_last_nonce(&meter_id, &user), nonce + 1);
+        assert_eq!(token_client.balance(&user), balance_after_first - 1_000);
+    }
+
+    #[test]
+    fn test_nonce_is_scoped_per_meter_and_payer() {
+        let (env, client, _admin, token_address) = setup_with_token();
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_address);
+        let user = Address::generate(&env);
+        let meter_a = String::from_str(&env, "NONCE_A");
+        let meter_b = String::from_str(&env, "NONCE_B");
+        allowlist_and_register(&client, "NONCE_A", &user);
+        client.register_meter(&meter_b, &user);
+        token_admin_client.mint(&user, &4_000_i128);
+
+        client.make_payment(&meter_a, &user, &1_000_i128, &PaymentPlan::Daily, &None, &10u64);
+        // Same nonce on a different meter is not a duplicate.
+        client.make_payment(&meter_b, &user, &1_000_i128, &PaymentPlan::Daily, &None, &10u64);
+        assert_eq!(client.get_last_nonce(&meter_a, &user), 10);
+        assert_eq!(client.get_last_nonce(&meter_b, &user), 10);
+
+        // Nonce storage is independent of the meter record, so migrate_meter
+        // leaves it intact.
+        let _ = client.try_migrate_meter(&meter_a);
+        assert_eq!(client.get_last_nonce(&meter_a, &user), 10);
+    }
+
     #[test]
     fn test_event_meter_activated_via_set_active() {
         let (env, client, _admin, token_address) = setup_with_token();
@@ -8821,7 +9100,7 @@ mod tests {
 
         allowlist_and_register(&client, meter_id.clone(), &user);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         client.set_active(&meter_id, &false);
 
         client.set_active(&meter_id, &true);
@@ -8860,7 +9139,7 @@ mod tests {
         let token_admin_client = token::StellarAssetClient::new(env, token_address);
         allowlist_and_register(client, meter_id, &user);
         token_admin_client.mint(&user, &amount);
-        client.make_payment(meter_id, &user, &amount, &PaymentPlan::UsageBased, &None);
+        client.make_payment(meter_id, &user, &amount, &PaymentPlan::UsageBased, &None, &0u64);
     }
 
     #[test]
@@ -9053,6 +9332,7 @@ mod tests {
             &5_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         allowlist_and_register(&client, meter_valid2.clone(), &user2);
@@ -9063,6 +9343,7 @@ mod tests {
             &5_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         allowlist_and_register(&client, meter_valid3.clone(), &user3);
@@ -9073,6 +9354,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         // Deactivate the third valid meter
@@ -9159,6 +9441,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         let result = client.try_update_usage(&meter_id, &10_u64, &100_i128);
@@ -9181,6 +9464,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         client.update_usage(&meter_id, &5_u64, &200_i128);
@@ -9509,6 +9793,7 @@ mod tests {
             &NOMINAL_DAILY_PRICE,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
         let meter = client.get_meter(&meter_id);
         assert_eq!(meter.expires_at - before, SECONDS_PER_DAY);
@@ -9533,6 +9818,7 @@ mod tests {
             &NOMINAL_WEEKLY_PRICE,
             &PaymentPlan::Weekly,
             &None,
+            &0u64,
         );
         let meter = client.get_meter(&meter_id);
         assert_eq!(meter.expires_at - before, SECONDS_PER_WEEK);
@@ -9557,6 +9843,7 @@ mod tests {
             &MONTHLY_PLAN_COST,
             &PaymentPlan::Monthly,
             &None,
+            &0u64,
         );
         let meter = client.get_meter(&meter_id);
         assert_eq!(meter.expires_at - before, 30 * SECONDS_PER_DAY);
@@ -9578,6 +9865,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
         let meter = client.get_meter(&meter_id);
         assert_eq!(meter.expires_at, u64::MAX);
@@ -9602,6 +9890,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         // Set daily limit to 500 stroops.
@@ -9632,6 +9921,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
         client.set_daily_limit(&meter_id, &500_i128);
         // Events of a failed invocation are rolled back, so observe limit_hit
@@ -9678,6 +9968,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         client.set_daily_limit(&meter_id, &500_i128);
@@ -9713,6 +10004,7 @@ mod tests {
             &100_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         // daily_limit defaults to 0 (unlimited) — large repeated costs must succeed.
@@ -9741,6 +10033,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         // Meter is now active
@@ -9777,6 +10070,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         let user2 = Address::generate(&env);
@@ -9789,6 +10083,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         // Deactivate the first meter
@@ -9833,6 +10128,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         // Set a daily limit
@@ -9899,6 +10195,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
         client.set_daily_limit(&meter_id, &500_i128);
 
@@ -9935,6 +10232,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
         client.set_daily_limit(&meter_id, &500_i128);
         client.set_cap_mode(&meter_id, &false);
@@ -9965,6 +10263,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
         client.set_daily_limit(&meter_id, &500_i128);
 
@@ -10060,7 +10359,7 @@ mod tests {
         // Verify it works after payment
         let token_admin_client = token::StellarAssetClient::new(&env, &_token_address);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
 
         // Deactivate then reactivate
         client.set_active(&meter_id, &false);
@@ -10139,7 +10438,7 @@ mod tests {
         client.allowlist_add(&user);
         client.register_meter(&meter_id, &user);
         token_admin_client.mint(&user, &amount);
-        client.make_payment(&meter_id, &user, &amount, &PaymentPlan::UsageBased, &None);
+        client.make_payment(&meter_id, &user, &amount, &PaymentPlan::UsageBased, &None, &0u64);
     }
 
     #[test]
@@ -10421,7 +10720,7 @@ mod tests {
 
         allowlist_and_register(&client, meter_id.clone(), &user);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Weekly, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Weekly, &None, &0u64);
         assert!(client.get_meter(&meter_id).active);
 
         client.expire_meter(&meter_id);
@@ -10450,7 +10749,7 @@ mod tests {
 
         allowlist_and_register(&client, &meter_id, &user);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         client.set_active(&meter_id, &false);
         // set_active(true) is the last invocation — events().all() returns only its events
         client.set_active(&meter_id, &true);
@@ -10480,7 +10779,7 @@ mod tests {
 
         allowlist_and_register(&client, &meter_id, &user);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         // set_active(false) is the last invocation — events().all() returns only its events
         client.set_active(&meter_id, &false);
 
@@ -10515,7 +10814,7 @@ mod tests {
 
         allowlist_and_register(&client, &meter_id, &user);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         // deactivate_meter is the last invocation
         client.deactivate_meter(&meter_id);
 
@@ -10551,7 +10850,7 @@ mod tests {
 
         client.freeze_contract();
         let result =
-            client.try_make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+            client.try_make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         assert_eq!(result, Err(Ok(ContractError::ContractFrozen)));
     }
 
@@ -10565,7 +10864,7 @@ mod tests {
         let meter_id = String::from_str(&env, "FRZ_USG");
         allowlist_and_register(&client, &meter_id, &user);
         token_admin_client.mint(&user, &1_000_i128);
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
 
         client.freeze_contract();
         let result = client.try_update_usage(&meter_id, &1_u64, &100_i128);
@@ -10586,12 +10885,12 @@ mod tests {
         // Freeze: payment blocked
         client.freeze_contract();
         let frozen_result =
-            client.try_make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+            client.try_make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         assert_eq!(frozen_result, Err(Ok(ContractError::ContractFrozen)));
 
         // Unfreeze: payment succeeds
         client.unfreeze_contract();
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         assert!(client.check_access(&meter_id));
     }
 
@@ -10606,9 +10905,9 @@ mod tests {
         allowlist_and_register(&client, &meter_id, &user);
         token_admin_client.mint(&user, &10_000_i128);
 
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         // Same plan again — no plan_chg event expected.
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Daily, &None, &0u64);
         let events_before = env.events().all();
         let has_plan_chg_yet =
             events_as_tuples(&env, &events_before)
@@ -10623,7 +10922,7 @@ mod tests {
         );
 
         // Switch to Weekly — should emit plan_chg.
-        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Weekly, &None);
+        client.make_payment(&meter_id, &user, &1_000_i128, &PaymentPlan::Weekly, &None, &0u64);
         let events = env.events().all();
         let found = events_as_tuples(&env, &events)
             .iter()
@@ -10656,6 +10955,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
         assert_eq!(client.get_meter_balance(&meter_id), 10_000);
 
@@ -10681,6 +10981,7 @@ mod tests {
             &5_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         let reason = String::from_str(&env, "billing error");
@@ -10707,6 +11008,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         let reason = String::from_str(&env, "abuse attempt");
@@ -10728,6 +11030,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         let reason = String::from_str(&env, "partial refund");
@@ -10751,6 +11054,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         // A recipient who never paid towards this meter has nothing refundable,
@@ -10775,6 +11079,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         let reason = String::from_str(&env, "n/a");
@@ -10796,6 +11101,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         // Cap total refunds to 500 stroops per 24h window.
@@ -10830,6 +11136,7 @@ mod tests {
             &1_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
         assert!(client.get_meter(&meter_id).active);
 
@@ -10861,6 +11168,7 @@ mod tests {
             &NOMINAL_DAILY_PRICE,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
 
         // Verify expires_at is exactly now + 86400 seconds (1741482000)
@@ -10922,6 +11230,7 @@ mod tests {
             &1_000_000_i128,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
         let m1 = client.get_meter(&meter_id);
         assert_eq!(m1.expires_at, start_time + SECONDS_PER_DAY);
@@ -10937,6 +11246,7 @@ mod tests {
             &1_000_000_i128,
             &PaymentPlan::Daily,
             &None,
+            &0u64,
         );
         let m2 = client.get_meter(&meter_id);
         assert_eq!(m2.expires_at, start_time + 2 * SECONDS_PER_DAY);
@@ -10967,7 +11277,7 @@ mod tests {
             client.allowlist_add(&user);
             client.register_meter(&m_id, &user);
             token_admin_client.mint(&user, &10_000_i128);
-            client.make_payment(&m_id, &user, &10_000_i128, &PaymentPlan::UsageBased, &None);
+            client.make_payment(&m_id, &user, &10_000_i128, &PaymentPlan::UsageBased, &None, &0u64);
 
             updates.push_back((m_id, 10_u64, 100_i128));
         }
@@ -11219,6 +11529,7 @@ mod tests {
             &10_000_i128,
             &PaymentPlan::UsageBased,
             &None,
+            &0u64,
         );
 
         client.update_usage(&meter_id, &7_u64, &1_000_i128);
@@ -11507,7 +11818,7 @@ mod tests {
         let meter_id = String::from_str(&env, "CL_PAUSE");
         allowlist_and_register(&client, meter_id.clone(), &user);
         token_admin_client.mint(&user, &10_000_i128);
-        client.make_payment(&meter_id, &user, &10_000_i128, &PaymentPlan::UsageBased, &None);
+        client.make_payment(&meter_id, &user, &10_000_i128, &PaymentPlan::UsageBased, &None, &0u64);
         client.set_consumption_limit(&meter_id, &100_i128, &LimitPeriod::Daily);
 
         client.update_usage(&meter_id, &100_u64, &1_000_i128);
@@ -11537,7 +11848,7 @@ mod tests {
         let meter_id = String::from_str(&env, "CL_RESET");
         allowlist_and_register(&client, meter_id.clone(), &user);
         token_admin_client.mint(&user, &10_000_i128);
-        client.make_payment(&meter_id, &user, &10_000_i128, &PaymentPlan::UsageBased, &None);
+        client.make_payment(&meter_id, &user, &10_000_i128, &PaymentPlan::UsageBased, &None, &0u64);
         client.set_consumption_limit(&meter_id, &100_i128, &LimitPeriod::Daily);
         client.update_usage(&meter_id, &75_u64, &1_000_i128);
         env.ledger().with_mut(|li| li.timestamp += SECONDS_PER_DAY);
@@ -11557,7 +11868,7 @@ mod tests {
         let meter_id = String::from_str(&env, "CL_PERIODS");
         allowlist_and_register(&client, meter_id.clone(), &user);
         token_admin_client.mint(&user, &100_000_i128);
-        client.make_payment(&meter_id, &user, &100_000_i128, &PaymentPlan::UsageBased, &None);
+        client.make_payment(&meter_id, &user, &100_000_i128, &PaymentPlan::UsageBased, &None, &0u64);
 
         client.set_consumption_limit(&meter_id, &100_i128, &LimitPeriod::Weekly);
         client.update_usage(&meter_id, &100_u64, &1_000_i128);

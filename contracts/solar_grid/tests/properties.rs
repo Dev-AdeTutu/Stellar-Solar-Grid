@@ -64,7 +64,7 @@ proptest! {
 
         let mut expected: i128 = 0;
         for p in &payments {
-            fx.client.make_payment(&meter, &owner, p, &PaymentPlan::UsageBased, &None);
+            fx.client.make_payment(&meter, &owner, p, &PaymentPlan::UsageBased, &None, &0u64);
             expected += p;
         }
         for c in &charges {
@@ -88,7 +88,7 @@ proptest! {
         let fx = Fixture::new();
         let (meter, owner) = fx.register("RFND");
         fx.mint(&owner, paid);
-        fx.client.make_payment(&meter, &owner, &paid, &PaymentPlan::UsageBased, &None);
+        fx.client.make_payment(&meter, &owner, &paid, &PaymentPlan::UsageBased, &None, &0u64);
         let reason = String::from_str(&fx.env, "prop");
 
         let mut refunded = 0i128;

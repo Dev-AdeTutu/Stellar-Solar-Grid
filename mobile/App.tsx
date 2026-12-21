@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -7,8 +7,11 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
+  Platform,
+  Switch,
   Text,
   TextInput,
+  ToastAndroid,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -18,6 +21,13 @@ import * as Notifications from "expo-notifications";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import NetInfo from "@react-native-community/netinfo";
 import { api, loadMeters, loadUsage, type MeterSummary, type UsageEvent, WEB_APP_URL } from "./src/api";
+import {
+  BIOMETRIC_PAYMENT_THRESHOLD_UNITS,
+  getBiometricSupport,
+  isBiometricGateEnabled,
+  requireBiometricForPayment,
+  setBiometricGateEnabled,
+} from "./src/biometricPaymentGate";
 import { hasNativePushEnabled, readSavedOwner, registerNativePush, unlockOwner, unregisterNativePush } from "./src/native";
 
 const COLORS = {
@@ -100,6 +110,15 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<"energy" | "wallet">("energy");
   const [pushEnabled, setPushEnabled] = useState(false);
+  const [biometricGate, setBiometricGate] = useState(true);
+  const [biometricGateSupported, setBiometricGateSupported] = useState(true);
+
+  useEffect(() => {
+    void (async () => {
+      setBiometricGate(await isBiometricGateEnabled());
+      setBiometricGateSupported((await getBiometricSupport()).available);
+    })();
+  }, []);
   const [isOnline, setIsOnline] = useState(true);
   const [queue, setQueue] = useState<QueuedPayment[]>([]);
   const [syncing, setSyncing] = useState(false);
@@ -259,6 +278,12 @@ export default function App() {
       Alert.alert("Check the amount", "Enter an amount greater than zero.");
       return;
     }
+    // #1395: biometric re-auth for large payments, before any submission or handoff.
+    const gate = await requireBiometricForPayment(numericAmount, selected);
+    if (!gate.allowed) {
+      showToast(gate.message ?? "Payment cancelled.");
+      return;
+    }
     const latestQueue = await readQueue();
     if (isDuplicatePayment(latestQueue, selected, numericAmount)) {
       Alert.alert("Duplicate payment", "A payment for this meter and amount was already made in the last 60 seconds.");
@@ -286,6 +311,24 @@ export default function App() {
     }
     const url = `${WEB_APP_URL}/pay?meter=${encodeURIComponent(selected)}&amount=${encodeURIComponent(numericAmount)}&plan=${encodeURIComponent(plan)}`;
     await Linking.openURL(url);
+  }
+
+  function showToast(message: string) {
+    if (Platform.OS === "android") ToastAndroid.show(message, ToastAndroid.LONG);
+    else Alert.alert("Payment not sent", message);
+  }
+
+  async function toggleBiometricGate(next: boolean) {
+    if (next) {
+      const support = await getBiometricSupport();
+      if (!support.available) {
+        setBiometricGateSupported(false);
+        Alert.alert("Biometrics unavailable", `${support.reason ?? "This device does not support biometrics."} Large payments will not require re-authentication.`);
+        return;
+      }
+    }
+    await setBiometricGateEnabled(next);
+    setBiometricGate(next);
   }
 
   async function enablePush() {
@@ -437,6 +480,18 @@ export default function App() {
                   <ActionButton title="Continue to payment" onPress={() => void topUp()} />
                 </View>
                 <View style={styles.notice}><Text style={styles.noticeMark}>i</Text><Text style={styles.noticeText}>Solar Grid never asks for your secret key. Confirm the meter and amount in your wallet before signing.</Text></View>
+                <View style={styles.notice}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.noticeText}>Require biometrics for payments above {BIOMETRIC_PAYMENT_THRESHOLD_UNITS.toLocaleString()} units</Text>
+                    {!biometricGateSupported && <Text style={styles.bodyMuted}>Not available: this device has no enrolled biometrics.</Text>}
+                  </View>
+                  <Switch
+                    accessibilityLabel="Require biometrics for large payments"
+                    value={biometricGate && biometricGateSupported}
+                    disabled={!biometricGateSupported}
+                    onValueChange={(next) => void toggleBiometricGate(next)}
+                  />
+                </View>
                 <ActionButton secondary title={pushEnabled ? "Disable low-balance alerts" : "Enable low-balance alerts"} onPress={() => void togglePush()} />
               </>
             )}

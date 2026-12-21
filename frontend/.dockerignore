@@ -1,0 +1,11 @@
+# Build output and dependencies are rebuilt inside the image.
+node_modules
+.next
+dist
+coverage
+.git
+.gitignore
+Dockerfile
+docker-compose.yml
+*.md
+# .env* files stay in the context: next build reads them.

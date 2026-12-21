@@ -8,13 +8,46 @@ info:
     Provides access to smart meter data, payment processing, energy statistics,
     provider revenue, webhook management, and admin utilities.  Most write
     endpoints and admin endpoints require the `X-Admin-Key` header.
+
+    ## Versioning (#1384)
+
+    Every `/api/...` path below is served under two version prefixes. Insert
+    the version after `/api`: `/api/stats` is available as `/api/v1/stats` and
+    `/api/v2/stats`.
+
+    | Prefix | Status | Response shape |
+    |---|---|---|
+    | `/api/v1/` | Deprecated | Unchanged from the original API. Every response carries `Deprecation`, `Sunset` and a `Link: <…>; rel="successor-version"` header. |
+    | `/api/` | Deprecated alias of v1 | Same as v1, same headers. |
+    | `/api/v2/` | Current | Object keys are `snake_case`; timestamps are ISO 8601 strings; list responses are wrapped in `V2ListEnvelope` (`{ data, meta: { total, cursor, has_more } }`) and accept `limit` (default 50, max 500) and `cursor` query parameters. |
+
+    Every response under `/api` carries an `API-Version` header (`v1` or `v2`).
+    The schemas below describe the v1 shape; apply the v2 rules above for v2.
   version: "0.1.0"
+  x-api-versions:
+    v1:
+      prefix: /api/v1
+      status: deprecated
+      sunset: "2027-06-30T00:00:00Z"
+    v2:
+      prefix: /api/v2
+      status: current
   license:
     name: MIT
 
 servers:
   - url: http://localhost:3001
-    description: Local development server
+    description: >
+      Local development server, v1 / unversioned paths (deprecated). Paths are
+      listed as `/api/...`; `/api/v1/...` is equivalent.
+  - url: http://localhost:3001/{apiVersionPrefix}
+    description: >
+      Local development server, versioned. With `v2`, the `/api` segment of each
+      path follows the version, e.g. `/api/stats` → `/api/v2/stats`.
+    variables:
+      apiVersionPrefix:
+        default: v2
+        enum: [v1, v2]
 
 # ── Security ──────────────────────────────────────────────────────────────────
 
@@ -28,8 +61,43 @@ components:
         Admin API key set via the `ADMIN_API_KEY` environment variable.
         Required for all write and admin-only endpoints.
 
+  headers:
+    ApiVersion:
+      description: "#1384 — the API version that served the request (`v1` or `v2`)."
+      schema: { type: string, enum: [v1, v2] }
+    Deprecation:
+      description: "Sent on /api/v1 and unversioned /api responses (RFC 9745), e.g. `@1797724800`."
+      schema: { type: string }
+    Sunset:
+      description: "Sent on /api/v1 and unversioned /api responses (RFC 8594): HTTP date after which v1 may be removed."
+      schema: { type: string }
+
+  parameters:
+    V2Limit:
+      name: limit
+      in: query
+      description: "/api/v2 list endpoints only: page size (default 50, max 500)."
+      schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+    V2Cursor:
+      name: cursor
+      in: query
+      description: "/api/v2 list endpoints only: the `meta.cursor` from the previous page."
+      schema: { type: string }
+
   schemas:
     # ── Common ────────────────────────────────────────────────────────────────
+
+    MqttDlqEntry:
+      type: object
+      description: Unprocessable MQTT payload held in the dead-letter queue (#1375).
+      properties:
+        id: { type: integer }
+        topic: { type: string }
+        raw_payload: { type: string }
+        error: { type: string }
+        received_at: { type: string, format: date-time }
+        retried_at: { type: string, format: date-time, nullable: true }
+        retry_count: { type: integer }
 
     EnergyForecastModel:
       type: [object, "null"]
@@ -38,6 +106,24 @@ components:
         trainingSamples: { type: integer }
         accuracyPct: { type: [number, "null"], minimum: 0, maximum: 100 }
         trainedAt: { type: string, format: date-time }
+
+    V2ListEnvelope:
+      type: object
+      description: "#1384 — every list response under /api/v2 is wrapped in this envelope."
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {}
+        meta:
+          type: object
+          required: [total, cursor, has_more]
+          properties:
+            total: { type: integer, minimum: 0 }
+            cursor:
+              type: [string, "null"]
+              description: Opaque cursor for the next page; pass it back as `?cursor=`. Null on the last page.
+            has_more: { type: boolean }
 
     Error:
       type: object
@@ -1261,6 +1347,68 @@ paths:
       responses:
         "200": { description: Alerts resolved }
         "422": { description: Missing/invalid alert_ids or reason }
+  /api/admin/mqtt/dlq:
+    get:
+      summary: List MQTT dead-letter queue entries (#1375)
+      description: Payloads that failed JSON parsing or schema validation, newest first (received_at desc).
+      operationId: listMqttDlq
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 50 } }
+        - { name: offset, in: query, required: false, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200":
+          description: Page of DLQ entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries: { type: array, items: { $ref: "#/components/schemas/MqttDlqEntry" } }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+                  alertThreshold: { type: integer }
+        "400": { description: Invalid limit or offset }
+        "401": { description: Missing or invalid admin credentials }
+  /api/admin/mqtt/dlq/{id}/retry:
+    post:
+      summary: Replay a DLQ payload through the full MQTT processing pipeline (#1375)
+      operationId: retryMqttDlqEntry
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        "200":
+          description: Payload processed successfully; retried_at and retry_count updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  error: { type: string, nullable: true }
+                  entry: { $ref: "#/components/schemas/MqttDlqEntry" }
+        "400": { description: Invalid id }
+        "404": { description: DLQ entry not found }
+        "422": { description: Payload rejected again; error, retried_at and retry_count updated }
+  /api/admin/mqtt/dlq/{id}:
+    delete:
+      summary: Discard a DLQ entry after root-cause analysis (#1375)
+      operationId: deleteMqttDlqEntry
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        "204": { description: Entry deleted }
+        "400": { description: Invalid id }
+        "404": { description: DLQ entry not found }
   /api/meters/{id}/balance:
     get:
       summary: Live meter balance
@@ -2677,11 +2825,6 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
-
-  # ── Solar ─────────────────────────────────────────────────────────────────────
-
-  /api/solar/forecast:
-=======
   # ── Solar ─────────────────────────────────────────────────────────────────────
 
   /api/solar/forecast:
