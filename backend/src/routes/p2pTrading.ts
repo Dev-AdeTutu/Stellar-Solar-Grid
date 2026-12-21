@@ -25,6 +25,7 @@ import {
   cancelOffer,
   getOpenOffers,
   getOffer,
+  refreshOfferStatus,
   getUserOffers,
   getUserMatches,
   runMatchingAlgorithm,
@@ -137,7 +138,7 @@ p2pTradingRouter.post(
 p2pTradingRouter.get(
   "/offers/:id",
   asyncHandler(async (req: Request, res: Response) => {
-    const offer = getOffer(req.params.id);
+    const offer = refreshOfferStatus(req.params.id);
     if (!offer) return res.status(404).json({ error: "Offer not found" });
     res.json(offer);
   }),

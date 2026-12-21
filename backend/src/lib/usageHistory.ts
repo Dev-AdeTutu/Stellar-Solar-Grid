@@ -159,6 +159,24 @@ export function getUsageHistory(
   });
 }
 
+/** All usage rows for a meter in [from, to], oldest first. Used for telemetry buckets. */
+export function getUsageHistoryRange(
+  meterId: string,
+  from: string,
+  to: string,
+  maxRows = 100_000,
+): { units: number; timestamp: string; balance_after: number }[] {
+  return pool.withConnection((database) =>
+    database
+      .prepare(
+        `SELECT units, timestamp, balance_after FROM usage_history
+         WHERE meter_id = ? AND timestamp >= ? AND timestamp <= ?
+         ORDER BY timestamp ASC LIMIT ?`,
+      )
+      .all(meterId, from, to, maxRows) as { units: number; timestamp: string; balance_after: number }[],
+  );
+}
+
 export function deleteUsageHistory(meterId: string): number {
   return pool.withConnection(
     (database) => database.prepare("DELETE FROM usage_history WHERE meter_id = ?").run(meterId).changes,

@@ -28,6 +28,8 @@ import { logger } from "../lib/logger.js";
 import { schema } from "../graphql/typeDefs.js";
 import { QueryLimitError, analyzeQuery } from "../graphql/complexity.js";
 import { getAllMeterHealth, getMeterHealth, recordHeartbeat } from "../lib/meterHealth.js";
+import { getUsageHistoryRange } from "../lib/usageHistory.js";
+import { bucketTelemetry, type TelemetryInterval } from "../lib/telemetryBuckets.js";
 import { getPrediction } from "../lib/usagePrediction.js";
 import { calcDailyKwh, computeSolarForecast, IRRADIANCE_ZONES } from "./solar.js";
 import {
@@ -342,6 +344,30 @@ export const rootValue = {
   },
   meterHealth: ({ meterId }: { meterId: string }) => getMeterHealth(meterId) ?? null,
   meterHealthDashboard: () => getAllMeterHealth(),
+  meterTelemetry: ({
+    meter_id,
+    from,
+    to,
+    interval,
+  }: {
+    meter_id: string;
+    from: string;
+    to: string;
+    interval: TelemetryInterval;
+  }) => {
+    const fromMs = Date.parse(from);
+    const toMs = Date.parse(to);
+    if (Number.isNaN(fromMs) || Number.isNaN(toMs)) {
+      throw new Error("from and to must be ISO 8601 date-times");
+    }
+    if (fromMs > toMs) throw new Error("from must be earlier than or equal to to");
+    const rows = getUsageHistoryRange(
+      String(meter_id),
+      new Date(fromMs).toISOString(),
+      new Date(toMs).toISOString(),
+    );
+    return bucketTelemetry(rows, interval);
+  },
   prediction: async ({ meterId, balance }: { meterId: string; balance?: number | null }, ctx?: Ctx) => {
     if (balance != null) {
       if (!Number.isFinite(balance) || balance < 0) {

@@ -7,7 +7,9 @@
  */
 
 export type TradeDirection = "sell" | "buy";
-export type TradeStatus = "open" | "matched" | "settled" | "cancelled" | "disputed";
+import { EventEmitter } from "node:events";
+
+export type TradeStatus = "open" | "matched" | "settled" | "cancelled" | "disputed" | "expired";
 
 export type TradeOffer = {
   id: string;
@@ -43,7 +45,22 @@ export type TradeMatch = {
 
 // 0.5% platform fee on each trade
 const PLATFORM_FEE_RATE = 0.005;
-const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_ORDER_EXPIRY_HOURS = 24;
+// Derivative orders keep a fixed 24 h default; spot offers use defaultOfferTtlMs().
+const DEFAULT_TTL_MS = DEFAULT_ORDER_EXPIRY_HOURS * 60 * 60 * 1000;
+
+/**
+ * Default lifetime of a new offer. ORDER_EXPIRY_HOURS overrides the 24 h
+ * default. Read on each call so a change takes effect without a restart.
+ */
+export function defaultOfferTtlMs(): number {
+  const hours = Number(process.env.ORDER_EXPIRY_HOURS);
+  const effective = Number.isFinite(hours) && hours > 0 ? hours : DEFAULT_ORDER_EXPIRY_HOURS;
+  return effective * 60 * 60 * 1000;
+}
+
+/** Emits "order:expired" with the expired TradeOffer when an open offer lapses. */
+export const tradeEvents = new EventEmitter();
 
 const offers = new Map<string, TradeOffer>();
 const matches = new Map<string, TradeMatch>();
@@ -76,7 +93,7 @@ export function createOffer(params: {
     minKwh: params.minKwh ?? Math.max(1, params.energyKwh * 0.1),
     status: "open",
     createdAt: now.toISOString(),
-    expiresAt: new Date(now.getTime() + (params.ttlMs ?? DEFAULT_TTL_MS)).toISOString(),
+    expiresAt: new Date(now.getTime() + (params.ttlMs ?? defaultOfferTtlMs())).toISOString(),
     meterId: params.meterId ?? null,
     location: params.location ?? null,
     islandId: params.islandId ?? null,
@@ -230,6 +247,34 @@ export function getIslandMatches(islandId: string): TradeMatch[] {
     const buy = offers.get(m.buyOfferId);
     return sell?.islandId === islandId || buy?.islandId === islandId;
   });
+}
+
+/** Expire one offer if its time has passed, so reads never show a lapsed offer as open. */
+export function refreshOfferStatus(offerId: string, now: Date = new Date()): TradeOffer | undefined {
+  const offer = offers.get(offerId);
+  if (offer && offer.status === "open" && new Date(offer.expiresAt).getTime() <= now.getTime()) {
+    offer.status = "expired";
+    tradeEvents.emit("order:expired", offer);
+  }
+  return offer;
+}
+
+/**
+ * Move every open offer whose expiresAt has passed to "expired", and emit
+ * "order:expired" for each. Unmatched units are not locked by a match, so
+ * the seller's remainingKwh is available again as soon as the status changes.
+ * Returns the offers that expired in this call.
+ */
+export function expireStaleOffers(now: Date = new Date()): TradeOffer[] {
+  const expired: TradeOffer[] = [];
+  for (const offer of offers.values()) {
+    if (offer.status === "open" && new Date(offer.expiresAt).getTime() <= now.getTime()) {
+      offer.status = "expired";
+      expired.push(offer);
+      tradeEvents.emit("order:expired", offer);
+    }
+  }
+  return expired;
 }
 
 export function cancelOffer(offerId: string, userId: string): TradeOffer {
