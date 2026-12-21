@@ -66,10 +66,12 @@ import { usageRouter } from "./routes/usage.js";
 import { meterMapRouter } from "./routes/meterMap.js";
 import { delegatesRouter } from "./routes/delegates.js";
 import { apiKeysRouter } from "./routes/apiKeys.js";
+import { apiVersioning } from "./middleware/apiVersioning.js";
 import { meterHealthRouter } from "./routes/meterHealth.js";
 import { twinDiffRouter } from "./routes/twinDiff.js";
 import { startTwinDivergenceMonitor } from "./lib/twinDiff.js";
 import { adminMeterOpsRouter } from "./routes/adminMeterOps.js";
+import { createAdminContractPauseRouter, getContractPaused } from "./routes/adminContractPause.js";
 import { emergencyContactsRouter } from "./routes/emergencyContacts.js";
 import { supportTicketsRouter } from "./routes/supportTickets.js";
 import { creditScoreRouter } from "./routes/creditScore.js";
@@ -137,6 +139,7 @@ import { exportRouter } from "./routes/export.js";
 import { pricingRouter } from "./routes/pricing.js";
 import { carbonCreditsRouter } from "./routes/carbonCredits.js";
 import { p2pTradingRouter } from "./routes/p2pTrading.js";
+import { startOfferExpiryJob } from "./lib/offerExpiryJob.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
 import { adminAlertsRouter } from "./routes/adminAlerts.js";
 import { adminMqttDlqRouter } from "./routes/adminMqttDlq.js";
@@ -169,6 +172,12 @@ import { startFederatedCoordinator, stopFederatedCoordinator } from "./lib/feder
 import { climateRiskRouter } from "./routes/climateRisk.js";
 import { lakeRouter, adminLakeRouter } from "./routes/lake.js";
 import { adminAuditRouter } from "./routes/adminAudit.js";
+import { adminWebhookQueueRouter } from "./routes/adminWebhookQueue.js";
+import { adminFleetStreamRouter } from "./routes/adminFleetStream.js";
+import { ensureWebhookQueueWorker } from "./lib/webhookQueue.js";
+import { stakingRouter } from "./routes/staking.js";
+import { startAutoCompoundKeeper } from "./lib/stakingAutoCompound.js";
+import { getStakerInfo } from "./lib/staking.js";
 import { quantumMigrationRouter } from "./routes/quantumMigration.js";
 
 // â”€â”€ Rate-limit config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -213,7 +222,13 @@ app.use(cors({ exposedHeaders: [
   "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
   "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
   "X-RateLimit-Policy", "Retry-After",
+  // #1384: API versioning headers
+  "API-Version", "Deprecation", "Sunset", "Link",
 ] }));
+// #1384: /api/v1/* and /api/v2/* are rewritten to the /api/* routers below;
+// v1 (and the unversioned alias) get Deprecation/Sunset headers, v2 gets the
+// ISO-8601 / snake_case / {data, meta} response shape.
+app.use(apiVersioning);
 app.use(globalRateLimiter);
 app.use(
   express.json({
@@ -275,6 +290,7 @@ app.use("/api/meters", twinDiffRouter);
 startTwinDivergenceMonitor();
 // #1308 / #1310: admin tamper history, MQTT rate-limit stats
 app.use("/api/admin/meters", adminMeterOpsRouter);
+app.use("/api/admin", writeLimiter, createAdminContractPauseRouter(stellarService));
 app.use("/api/users/emergency-contacts", emergencyContactsRouter);
 app.use("/api/users", writeLimiter, creditScoreRouter);
 app.use("/api/meters", predictionRouter);
@@ -400,8 +416,14 @@ app.use("/api/market/analytics", marketTradeAnalyticsRouter);
 app.use("/api/admin", writeLimiter, adminHealthReportsRouter);
 app.use("/api/admin/dashboard", adminDashboardRouter);
 app.use("/api/admin/alerts", adminAlertsRouter);
-// #1375: MQTT dead-letter queue inspection / replay / discard
-app.use("/api/admin/mqtt/dlq", adminMqttDlqRouter);
+// #1383: durable webhook queue inspection + manual retry
+app.use("/api/admin/webhooks/queue", writeLimiter, adminWebhookQueueRouter);
+ensureWebhookQueueWorker();
+// #1385: live fleet event stream (SSE)
+app.use("/api/admin/fleet", adminFleetStreamRouter);
+// #1389: staking positions + auto-compound keeper (runs once per epoch)
+app.use("/api/staking", stakingRouter);
+startAutoCompoundKeeper(stellarService, getStakerInfo);
 // #941: grid resilience scoring
 app.use("/api/grid", gridResilienceRouter);
 app.use("/api/grid-services", gridServicesRouter);
@@ -486,8 +508,10 @@ app.get('/api/meters/:meterId/firmware', (req: Request, res: Response) => {
   });
 });
 
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok' });
+app.get('/api/health', async (_req: Request, res: Response) => {
+  // #1381 — surface the on-chain emergency pause flag (null if RPC unreachable).
+  const contractPaused = await getContractPaused(stellarService);
+  res.json({ status: 'ok', contractPaused });
 });
 
 const httpServer = createServer(app);
@@ -552,6 +576,7 @@ httpServer.listen(PORT, () => {
   console.log(`Backend listening on port ${PORT}`);
   startTheftMonitor();
   startEventIndexer();
+startOfferExpiryJob();
   startRecommendationWorker();
 });
 

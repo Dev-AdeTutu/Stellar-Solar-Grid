@@ -10,6 +10,7 @@
 
 import { handleHeartbeatMessage } from "../lib/meterHealth.js";
 import { handleDeviceTelemetry } from "../lib/deviceRegistry.js";
+import { withEnvelopeTrace } from "../lib/mqttTraceContext.js";
 import { handleBatteryTelemetry } from "../lib/battery.js";
 import { handleFirmwareStatusMessage, handleFirmwareProgressMessage } from "../lib/firmware.js";
 import { processOperationalMessage, registeredMeter, stopMeterOperations } from "./meterOperations.js";
@@ -1324,12 +1325,16 @@ function startMqttBridge() {
       // submission. Best-effort — never blocks the billing path.
       await runEdgeInferenceSafely(meterId, { units, cost });
 
-      const event = await persistAndSubmitUsageEvent({
-        meterId,
-        units,
-        cost,
-        sourceTopic: topic,
-      });
+      // #1386: run submission under the meter's trace context so the Stellar
+      // spans it starts join the same trace as the frontend request.
+      const event = await withEnvelopeTrace(raw, () =>
+        persistAndSubmitUsageEvent({
+          meterId,
+          units,
+          cost,
+          sourceTopic: topic,
+        }),
+      );
 
       if (!event) return; // Buffered in memory by usageEvents until SQLite is writable.
 

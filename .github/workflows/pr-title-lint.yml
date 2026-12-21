@@ -1,0 +1,62 @@
+name: PR title lint
+
+# Enforces Conventional Commits on PR titles so changelogs and version bumps
+# can be generated from history. Allowed types and scopes are listed below.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  title:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check title
+        id: check
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -u
+          TYPES="feat fix chore docs refactor test ci perf revert"
+          SCOPES="contracts backend frontend mobile ml infra iot"
+          PATTERN='^([a-z]+)(\(([a-z0-9-]+)\))?!?: .+'
+          if [[ ! "$TITLE" =~ $PATTERN ]]; then
+            echo "reason=Title must look like 'type(scope): summary', for example 'fix(backend): ...'." >> "$GITHUB_OUTPUT"
+            echo "::error::PR title does not follow Conventional Commits"
+            exit 1
+          fi
+          TYPE="${BASH_REMATCH[1]}"
+          SCOPE="${BASH_REMATCH[3]:-}"
+          if ! [[ " $TYPES " == *" $TYPE "* ]]; then
+            echo "reason=Unknown type '$TYPE'. Allowed types: $TYPES." >> "$GITHUB_OUTPUT"
+            echo "::error::Unknown type '$TYPE'"
+            exit 1
+          fi
+          if [[ -n "$SCOPE" ]] && ! [[ " $SCOPES " == *" $SCOPE "* ]]; then
+            echo "::warning::Scope '$SCOPE' is not in the known list: $SCOPES"
+          fi
+          echo "reason=" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on failure
+        if: failure() && steps.check.outputs.reason != ''
+        uses: actions/github-script@v7
+        env:
+          REASON: ${{ steps.check.outputs.reason }}
+        with:
+          script: |
+            const body = [
+              '**PR title does not follow Conventional Commits.**',
+              '',
+              process.env.REASON,
+              '',
+              'See the [Conventional Commits section of CONTRIBUTING.md](../blob/main/CONTRIBUTING.md#conventional-commits-pr-titles).',
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body,
+            });

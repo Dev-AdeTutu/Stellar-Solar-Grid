@@ -7,6 +7,7 @@ import { I18nProvider } from "@/components/I18nProvider";
 import { ContractPauseBanner } from "@/components/ContractPauseBanner";
 import { MaintenanceBanner } from "@/components/MaintenanceBanner";
 import { Footer } from "@/components/Footer";
+import { SkipToContent } from "@/components/SkipToContent";
 import { WidgetSync } from "@/components/WidgetSync";
 import ChatWidget from "@/components/ChatWidget";
 import { branding, brandingCssVars } from "@/lib/branding";
@@ -43,16 +44,19 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
       </head>
       <body>
-        <a href="#main-content" className="skip-link">
-          Skip to main content
-        </a>
+        <SkipToContent />
         <ErrorBoundary>
           <I18nProvider>
             <ServiceWorkerRegister />
             <WidgetSync />
             <OfflineBanner />
             <ContractPauseBanner />
-            <ToastProvider>{children}<ChatWidget /></ToastProvider>
+            <ToastProvider>
+              <div id="app-content" tabIndex={-1} className="outline-none">
+                {children}
+              </div>
+              <ChatWidget />
+            </ToastProvider>
             <Footer />
           </I18nProvider>
         </ErrorBoundary>

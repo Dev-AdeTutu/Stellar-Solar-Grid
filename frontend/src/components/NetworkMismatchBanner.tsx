@@ -95,7 +95,7 @@ export function NetworkMismatchBanner() {
       className="flex items-center justify-between gap-3 border-b border-yellow-500/30 bg-yellow-900/20 px-4 py-2.5 text-sm text-yellow-300"
     >
       <span className="flex items-center gap-2">
-        <svg
+        <svg aria-hidden="true" focusable="false"
           className="h-4 w-4 shrink-0 text-yellow-400"
           viewBox="0 0 20 20"
           fill="currentColor"
