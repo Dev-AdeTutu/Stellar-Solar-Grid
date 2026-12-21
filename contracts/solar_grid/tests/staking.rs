@@ -258,3 +258,41 @@ fn stake_token_cannot_change_while_funds_are_held() {
         .configure_staking(&st.stake_token, &st.reward_token, &5, &60);
     assert_eq!(st.fx.client.get_staking_config().reward_rate, 5);
 }
+
+#[test]
+fn compound_moves_rewards_into_stake_when_tokens_match() {
+    let fx = Fixture::new();
+    fx.set_time(1_000);
+    let tok = fx
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&fx.env))
+        .address();
+    fx.client.configure_staking(&tok, &tok, &RATE, &COOLDOWN);
+    let funder = Address::generate(&fx.env);
+    token::StellarAssetClient::new(&fx.env, &tok).mint(&funder, &1_000_000);
+    fx.client.fund_staking_rewards(&funder, &1_000_000);
+    let alice = Address::generate(&fx.env);
+    token::StellarAssetClient::new(&fx.env, &tok).mint(&alice, &500);
+    fx.client.stake(&alice, &500);
+
+    fx.advance(100);
+    assert_eq!(fx.client.compound_staking_rewards(&alice), RATE * 100);
+    let info = fx.client.get_stake_info(&alice);
+    assert_eq!(info.staked, 500 + RATE * 100);
+    assert_eq!(info.pending_rewards, 0);
+    assert_eq!(fx.client.get_staking_pool().total_staked, 500 + RATE * 100);
+    // Nothing more to compound within the same ledger.
+    assert_eq!(fx.client.compound_staking_rewards(&alice), 0);
+}
+
+#[test]
+fn compound_rejects_distinct_reward_token() {
+    let st = setup();
+    st.fund(1_000_000);
+    let alice = st.staker(500);
+    st.fx.advance(10);
+    assert_eq!(
+        st.fx.client.try_compound_staking_rewards(&alice),
+        Err(Ok(ContractError::InvalidConfiguration))
+    );
+}

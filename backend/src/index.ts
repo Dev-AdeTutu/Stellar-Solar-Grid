@@ -170,6 +170,12 @@ import { startFederatedCoordinator, stopFederatedCoordinator } from "./lib/feder
 import { climateRiskRouter } from "./routes/climateRisk.js";
 import { lakeRouter, adminLakeRouter } from "./routes/lake.js";
 import { adminAuditRouter } from "./routes/adminAudit.js";
+import { adminWebhookQueueRouter } from "./routes/adminWebhookQueue.js";
+import { adminFleetStreamRouter } from "./routes/adminFleetStream.js";
+import { ensureWebhookQueueWorker } from "./lib/webhookQueue.js";
+import { stakingRouter } from "./routes/staking.js";
+import { startAutoCompoundKeeper } from "./lib/stakingAutoCompound.js";
+import { getStakerInfo } from "./lib/staking.js";
 import { quantumMigrationRouter } from "./routes/quantumMigration.js";
 
 // â”€â”€ Rate-limit config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -402,6 +408,14 @@ app.use("/api/market/analytics", marketTradeAnalyticsRouter);
 app.use("/api/admin", writeLimiter, adminHealthReportsRouter);
 app.use("/api/admin/dashboard", adminDashboardRouter);
 app.use("/api/admin/alerts", adminAlertsRouter);
+// #1383: durable webhook queue inspection + manual retry
+app.use("/api/admin/webhooks/queue", writeLimiter, adminWebhookQueueRouter);
+ensureWebhookQueueWorker();
+// #1385: live fleet event stream (SSE)
+app.use("/api/admin/fleet", adminFleetStreamRouter);
+// #1389: staking positions + auto-compound keeper (runs once per epoch)
+app.use("/api/staking", stakingRouter);
+startAutoCompoundKeeper(stellarService, getStakerInfo);
 // #941: grid resilience scoring
 app.use("/api/grid", gridResilienceRouter);
 app.use("/api/grid-services", gridServicesRouter);

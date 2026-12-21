@@ -1,4 +1,4 @@
-import { Counter, Gauge, register } from "prom-client";
+import { Counter, Gauge, Histogram, register } from "prom-client";
 
 export const mqttMessages = new Counter({
   name: "solargrid_mqtt_messages_total",
@@ -196,4 +196,18 @@ export const rateLimitViolations = new Counter({
   name: "solargrid_rate_limit_violations_total",
   help: "Total rate limit violations (429) by hashed client IP",
   labelNames: ["ip_hash"] as const,
+});
+
+/** #1383 — End-to-end latency of individual webhook delivery attempts. */
+export const webhookDeliveryLatency = new Histogram({
+  name: "solargrid_webhook_delivery_latency_ms",
+  help: "Latency of webhook delivery attempts in milliseconds",
+  labelNames: ["event_type", "outcome"] as const,
+  buckets: [25, 50, 100, 250, 500, 1000, 2500, 5000, 10000],
+});
+
+/** #1385 — Number of open admin fleet SSE connections. */
+export const sseActiveConnections = new Gauge({
+  name: "solargrid_sse_active_connections",
+  help: "Currently open admin fleet Server-Sent Events connections",
 });

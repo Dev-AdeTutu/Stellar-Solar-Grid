@@ -6,6 +6,8 @@ import { logger } from "./logger.js";
 import { webhookDeliveries, webhookDeliveryFailures } from "./metrics.js";
 import { getReqId } from "./requestContext.js";
 import { registerDatabase } from "./databaseLifecycle.js";
+import { SIGNATURE_HEADER, signWebhookPayload, generateWebhookSecret } from "./webhookSignature.js";
+import { enqueueWebhook } from "./webhookQueue.js";
 
 const DB_PATH =
   process.env.WEBHOOKS_DB_PATH ??
@@ -356,16 +358,22 @@ export function getWebhooksByProvider(providerId: string): WebhookRecord[] {
 }
 
 /**
- * Fire a webhook with automatic retry on failure.
- * Implements exponential backoff: 1s, 2s, 4s, 8s, 16s (max 5 retries)
+ * Fire a webhook through the durable delivery queue (#1383).
+ *
+ * The dispatch is persisted to `webhook_queue` before the HTTP call and
+ * retried on the 1m → 5m → 15m → 1h → 6h schedule (±10% jitter). After five
+ * failures the row is dead-lettered and an admin is emailed.
  *
  * @param correlationId Optional X-Request-ID to forward on the outbound request for tracing.
  */
 export async function fireWebhook(url: string, payload: string, correlationId?: string): Promise<void> {
-  // Resume from the persisted attempt counter so a restart doesn't reset backoff.
-  const deliveryKey = buildDeliveryKey(url, payload);
-  const persistedAttempt = getPersistedAttempt(deliveryKey);
-  return fireWebhookInternal(url, payload, persistedAttempt, correlationId, deliveryKey);
+  if (isCircuitOpen(url)) {
+    logger.warn("Webhook circuit breaker open; delivery queued for later retry", { url });
+  }
+  initDatabase();
+  const row = await enqueueWebhook(url, payload, { correlationId: correlationId ?? getReqId() });
+  if (row?.status === "delivered") recordDeliverySuccess(url);
+  else recordDeliveryFailure(url);
 }
 
 async function fireWebhookInternal(

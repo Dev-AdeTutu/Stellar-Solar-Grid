@@ -420,6 +420,45 @@ impl SolarGridContract {
         Ok(reward)
     }
 
+    /// Keeper (admin): reinvest a staker's accrued rewards into their stake
+    /// (#1389 auto-compound). Off-chain, the keeper only calls this for
+    /// positions whose owner opted in to auto-compounding. Only valid when the
+    /// stake and reward token are the same asset, since rewards are moved
+    /// into the staked balance without leaving the contract. Returns the
+    /// amount compounded; emits `stk_cmpd` with (staker, added, new_total).
+    pub fn compound_staking_rewards(env: Env, staker: Address) -> Result<i128, ContractError> {
+        Self::require_not_paused(&env)?;
+        Self::require_admin(&env)?;
+        let (cfg, mut pool) = touch_pool(&env)?;
+        if cfg.stake_token != cfg.reward_token {
+            return Err(ContractError::InvalidConfiguration);
+        }
+        let mut pos = load_position(&env, &staker);
+        if pos.amount == 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        settle(&mut pos, &pool)?;
+        let reward = pos.pending_rewards;
+        if reward > 0 {
+            pos.pending_rewards = 0;
+            pos.amount = pos.amount.checked_add(reward).ok_or(ContractError::InvalidAmount)?;
+            pool.total_staked = pool
+                .total_staked
+                .checked_add(reward)
+                .ok_or(ContractError::InvalidAmount)?;
+        }
+        reset_debt(&mut pos, &pool)?;
+        save_position(&env, &staker, &pos);
+        env.storage().instance().set(&StakeKey::Pool, &pool);
+        if reward > 0 {
+            env.events().publish(
+                (symbol_short!("solar"), symbol_short!("stk_cmpd")),
+                (staker, reward, pos.amount),
+            );
+        }
+        Ok(reward)
+    }
+
     pub fn get_staking_config(env: Env) -> Result<StakingConfig, ContractError> {
         load_config(&env)
     }
