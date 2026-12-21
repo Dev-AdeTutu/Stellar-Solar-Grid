@@ -66,6 +66,7 @@ import { usageRouter } from "./routes/usage.js";
 import { meterMapRouter } from "./routes/meterMap.js";
 import { delegatesRouter } from "./routes/delegates.js";
 import { apiKeysRouter } from "./routes/apiKeys.js";
+import { apiVersioning } from "./middleware/apiVersioning.js";
 import { meterHealthRouter } from "./routes/meterHealth.js";
 import { twinDiffRouter } from "./routes/twinDiff.js";
 import { startTwinDivergenceMonitor } from "./lib/twinDiff.js";
@@ -212,7 +213,13 @@ app.use(cors({ exposedHeaders: [
   "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
   "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
   "X-RateLimit-Policy", "Retry-After",
+  // #1384: API versioning headers
+  "API-Version", "Deprecation", "Sunset", "Link",
 ] }));
+// #1384: /api/v1/* and /api/v2/* are rewritten to the /api/* routers below;
+// v1 (and the unversioned alias) get Deprecation/Sunset headers, v2 gets the
+// ISO-8601 / snake_case / {data, meta} response shape.
+app.use(apiVersioning);
 app.use(globalRateLimiter);
 app.use(
   express.json({
