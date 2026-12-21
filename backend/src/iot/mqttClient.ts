@@ -181,6 +181,26 @@ export function publishEdgeResults(meterId: string, results: unknown): void {
   });
 }
 
+/**
+ * #1288: publish a shadow self-healing recovery command/result for a meter.
+ * Topic: solargrid/meters/{id}/recovery/result
+ */
+export function publishRecoveryResult(meterId: string, payload: unknown): void {
+  const topic = `solargrid/meters/${meterId}/recovery/result`;
+  try {
+    const mqttClient = getMqttClient();
+    mqttClient.publish(topic, JSON.stringify(payload), { qos: 1 }, (err) => {
+      if (err) {
+        logger.error('Failed to publish recovery result', { meterId, err });
+      } else {
+        logger.debug('Published recovery result', { meterId, topic });
+      }
+    });
+  } catch (err) {
+    logger.error('Failed to publish recovery result', { meterId, err });
+  }
+}
+
 function getReconnectDelay(): number {
   const delay = Math.min(
     INITIAL_RECONNECT_DELAY * Math.pow(BACKOFF_MULTIPLIER, reconnectAttempts),
