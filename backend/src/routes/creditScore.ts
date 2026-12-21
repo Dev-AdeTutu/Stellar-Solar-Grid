@@ -19,6 +19,7 @@ import {
   setCreditOverride,
 } from "../lib/creditOverrides.js";
 import { logger } from "../lib/logger.js";
+import { evaluateCreditTier } from "../lib/creditTierWebhooks.js";
 import {
   computeReputationScore,
   getReputationRecord,
@@ -53,6 +54,13 @@ creditScoreRouter.get(
   asyncHandler(async (req, res) => {
     const { address } = req.params as { address: string };
     const computed = buildCreditScoreResult(address);
+    // #1387: notify partners when the computed tier changes. Overrides do not
+    // trigger notifications. A failure here must not fail the score response.
+    try {
+      evaluateCreditTier({ address, score: computed.score, tier: computed.tier });
+    } catch (err: any) {
+      logger.error("Credit-tier evaluation failed", { address, error: err?.message });
+    }
     const override = getActiveCreditOverride(address);
 
     if (!override) {

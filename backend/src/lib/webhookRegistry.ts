@@ -13,6 +13,14 @@ const DB_PATH =
   process.env.WEBHOOKS_DB_PATH ??
   path.resolve(process.cwd(), "data", "webhooks.sqlite");
 
+/** Per-delivery options for callers that sign payloads themselves (#1387). */
+export interface DeliveryOptions {
+  /** Extra headers, applied after the defaults so they can override them. */
+  headers?: Record<string, string>;
+  /** Skip the registry's X-Signature-256 signing (the caller supplies its own). */
+  skipDefaultSignature?: boolean;
+}
+
 interface WebhookQueueItem {
   url: string;
   payload: string;
@@ -20,6 +28,7 @@ interface WebhookQueueItem {
   nextRetryAt: number;
   /** X-Request-ID to forward on delivery for tracing */
   correlationId?: string;
+  options?: DeliveryOptions;
 }
 
 export interface WebhookRecord {
@@ -382,6 +391,7 @@ async function fireWebhookInternal(
   attempt: number,
   correlationId?: string,
   deliveryKey?: string,
+  options?: DeliveryOptions,
 ): Promise<void> {
   // Fall back to the current async context's request ID when not explicitly supplied
   const effectiveCorrelationId = correlationId ?? getReqId();
@@ -401,9 +411,12 @@ async function fireWebhookInternal(
   if (effectiveCorrelationId) {
     headers["X-Request-ID"] = effectiveCorrelationId;
   }
+  Object.assign(headers, options?.headers ?? {});
 
-  const secret = resolveSigningSecret(url);
-  if (secret) {
+  const secret = options?.skipDefaultSignature ? null : resolveSigningSecret(url);
+  if (options?.skipDefaultSignature) {
+    // Caller signs the payload itself (see creditTierWebhooks.ts).
+  } else if (secret) {
     headers[SIGNATURE_HEADER] = signWebhookPayload(secret, payload);
   } else {
     logger.warn("Firing webhook without a signing secret configured", { url });
@@ -464,7 +477,7 @@ async function fireWebhookInternal(
       const nextRetryAt = Date.now() + backoffMs;
       // Persist the incremented attempt counter so it survives a restart.
       persistAttempt(effectiveDeliveryKey, attempt + 1, nextRetryAt);
-      retryQueue.push({ url, payload, attempt: attempt + 1, nextRetryAt, correlationId: effectiveCorrelationId });
+      retryQueue.push({ url, payload, attempt: attempt + 1, nextRetryAt, correlationId: effectiveCorrelationId, options });
       scheduleRetryProcessor();
     } else {
       const urlHash = crypto.createHash("sha256").update(url).digest("hex").slice(0, 12);
@@ -523,7 +536,7 @@ function processRetryQueue(): void {
   // Fire ready webhooks
   for (const item of readyItems) {
     const deliveryKey = buildDeliveryKey(item.url, item.payload);
-    fireWebhookInternal(item.url, item.payload, item.attempt, item.correlationId, deliveryKey).catch(() => {
+    fireWebhookInternal(item.url, item.payload, item.attempt, item.correlationId, deliveryKey, item.options).catch(() => {
       // Errors are handled inside fireWebhookInternal
     });
   }
