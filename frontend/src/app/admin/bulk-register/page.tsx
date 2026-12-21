@@ -19,6 +19,7 @@ export default function BulkRegisterPage() {
   const [previewed, setPreviewed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
 
   async function post(dryRun: boolean) {
     const res = await fetch(`${API_BASE}/api/admin/meters/bulk-register${dryRun ? "?dry_run=true" : ""}`, {
@@ -37,6 +38,7 @@ export default function BulkRegisterPage() {
     setCsv(await file.text());
     setPreviewed(false);
     setResults([]);
+    setProgress(null);
     setError("");
   }
 
@@ -59,12 +61,16 @@ export default function BulkRegisterPage() {
   async function confirm() {
     setBusy(true);
     setError("");
+    setResults([]);
+    setProgress({ done: 0, total: valid.length });
     try {
       const data = await post(false);
       setResults(data.results ?? []);
+      setProgress({ done: valid.length, total: valid.length });
       setPreviewed(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Registration failed");
+      setProgress(null);
     } finally {
       setBusy(false);
     }
@@ -126,6 +132,21 @@ export default function BulkRegisterPage() {
           >
             {busy ? "Registering…" : `Confirm and register ${valid.length} meters`}
           </button>
+        </section>
+      )}
+
+      {progress && (
+        <section className="space-y-2">
+          <div className="flex items-center justify-between text-xs text-gray-300">
+            <span>Registering meters…</span>
+            <span>{progress.done} / {progress.total}</span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded bg-white/10">
+            <div
+              className="h-full bg-solar-yellow transition-all"
+              style={{ width: `${progress.total ? Math.round((progress.done / progress.total) * 100) : 0}%` }}
+            />
+          </div>
         </section>
       )}
 
