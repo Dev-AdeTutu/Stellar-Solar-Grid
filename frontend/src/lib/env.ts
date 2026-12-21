@@ -12,6 +12,8 @@ const envSchema = z.object({
   NEXT_PUBLIC_SUPPORTED_LOCALES: z.string().default("en,es,fr,de,zh,ar,sw,pt"),
   NEXT_PUBLIC_BACKEND_URL: z.string().url().default("http://localhost:3001"),
   NEXT_PUBLIC_API_URL: z.string().url().default("http://localhost:3001"),
+  // #1384 — which backend API namespace to call (/api/v1 is deprecated).
+  NEXT_PUBLIC_API_VERSION: z.enum(["v1", "v2"]).default("v2"),
   NEXT_PUBLIC_COLLAB_API_URL: z.string().url().default("http://localhost:3000/api/v1"),
   NEXT_PUBLIC_NETWORK_PASSPHRASE: z.string().min(1).default("Test SDF Network ; September 2015"),
   NEXT_PUBLIC_CONTRACT_ID: z
@@ -51,6 +53,7 @@ function loadEnv() {
     NEXT_PUBLIC_SUPPORTED_LOCALES: process.env.NEXT_PUBLIC_SUPPORTED_LOCALES,
     NEXT_PUBLIC_BACKEND_URL: process.env.NEXT_PUBLIC_BACKEND_URL,
     NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL,
+    NEXT_PUBLIC_API_VERSION: process.env.NEXT_PUBLIC_API_VERSION,
     NEXT_PUBLIC_COLLAB_API_URL: process.env.NEXT_PUBLIC_COLLAB_API_URL,
     NEXT_PUBLIC_NETWORK_PASSPHRASE: process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE,
     NEXT_PUBLIC_CONTRACT_ID: process.env.NEXT_PUBLIC_CONTRACT_ID,
