@@ -26,4 +26,8 @@ RUN addgroup -S solargrid && adduser -S solargrid -G solargrid \
 
 USER solargrid
 
+# Uses node instead of curl/wget, which the alpine image may not include.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "require('http').get('http://127.0.0.1:' + (process.env.PORT || 3001) + '/api/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
+
 CMD ["node", "dist/index.js"]
