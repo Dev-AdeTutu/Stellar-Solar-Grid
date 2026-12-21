@@ -10,6 +10,8 @@ use soroban_sdk::{
 mod carbon;
 mod certificates;
 mod commons;
+mod commons_rules;
+mod plans;
 mod insurance;
 mod multi_asset;
 mod leases;
@@ -32,6 +34,8 @@ pub use commons::{
     CommonsConflict, CommonsMember, CommonsResource, CommonsRule, CommonsSanction,
     CommonsViolation, MAX_COMMONS_PAGE,
 };
+pub use commons_rules::{CommonRuleKind, CommonRuleProposal, CommonRuleStatus, CommonRules};
+pub use plans::PlanConfig;
 pub use insurance::{ClaimStatus, InsuranceClaim, InsurancePolicy};
 pub use multi_asset::{SupportedAsset, RATE_SCALE};
 pub use leases::{LeaseAgreement, LeaseStatus};
@@ -224,6 +228,24 @@ pub enum ContractError {
     InvalidBundle = 90,
     /// The prepaid bundle has expired (#965).
     BundleExpired = 91,
+    /// No admin-configured payment plan exists with the given id (#1380).
+    PlanNotFound = 104,
+    /// Payment plan config is invalid (empty name, zero duration/price) (#1380).
+    InvalidPlanConfig = 105,
+    /// Caller is not a registered co-owner of the commons resource (#1382).
+    NotCoOwner = 106,
+    /// No commons rule proposal exists with the given id (#1382).
+    CommonRuleNotFound = 107,
+    /// The 48-hour voting window is closed or the proposal is finalized (#1382).
+    CommonRuleVotingClosed = 108,
+    /// The co-owner has already voted on this commons rule (#1382).
+    CommonRuleAlreadyVoted = 109,
+    /// Commons rule parameters are invalid (#1382).
+    InvalidCommonRule = 110,
+    /// The 48-hour voting window is still open (#1382).
+    CommonRuleVotingOpen = 111,
+    /// Access denied by a passed commons rule (quota or access hours) (#1382).
+    CommonAccessDenied = 112,
 }
 
 pub mod algo_market;
@@ -422,6 +444,9 @@ pub enum PaymentPlan {
     Weekly,
     Monthly,
     UsageBased,
+    /// Admin-configured plan from the plan registry, by `plan_id` (#1380).
+    /// Duration and price come from [`PlanConfig`]; see `make_payment_for_plan`.
+    Custom(u32),
 }
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -808,6 +833,9 @@ fn plan_duration_secs(plan: &PaymentPlan) -> u64 {
         PaymentPlan::Weekly => SECONDS_PER_WEEK,
         PaymentPlan::Monthly => 30 * SECONDS_PER_DAY,
         PaymentPlan::UsageBased => u64::MAX,
+        // Custom plans resolve their real duration from the plan registry at
+        // payment time; this env-free helper falls back to one day.
+        PaymentPlan::Custom(_) => SECONDS_PER_DAY,
     }
 }
 
@@ -829,6 +857,7 @@ pub fn calculate_prorated_duration(amount: i128, plan: &PaymentPlan) -> u64 {
         PaymentPlan::Weekly => (SECONDS_PER_WEEK, WEEKLY_PLAN_COST),
         PaymentPlan::Monthly => (30 * SECONDS_PER_DAY, MONTHLY_PLAN_COST),
         PaymentPlan::UsageBased => return u64::MAX,
+        PaymentPlan::Custom(_) => (SECONDS_PER_DAY, DAILY_PLAN_COST),
     };
     let secs = (amount as u128).saturating_mul(period as u128) / (cost as u128);
     (secs.min(u64::MAX as u128) as u64).max(1)
@@ -2605,11 +2634,11 @@ impl SolarGridContract {
 
     // ── Issue #672: emergency pause ───────────────────────────────────────────
 
-    /// Pause payments and meter registration for up to 48 hours.
+    /// Pause payments, meter registration and usage updates for up to 48 hours.
     ///
-    /// Usage reporting and all read-only methods remain available while paused,
-    /// allowing the oracle and dashboards to continue operating during an
-    /// incident. The pause is admin-only and emits the compact on-chain event
+    /// While paused, `make_payment`, `update_usage` and `batch_update_usage`
+    /// return `ContractPaused` (#1381); all read-only methods remain available
+    /// so dashboards keep working during an incident. The pause is admin-only and emits the compact on-chain event
     /// topic `paused` (logical event name: `contract_paused`).
     pub fn pause(env: Env) -> Result<(), ContractError> {
         Self::require_admin_action(&env, "pause", "contract")?;
@@ -2631,7 +2660,12 @@ impl SolarGridContract {
         );
         env.events().publish(
             (EVT_NS, Symbol::new(&env, "contract_paused")),
-            (admin, now, MAX_PAUSE_DURATION),
+            (admin.clone(), now, MAX_PAUSE_DURATION),
+        );
+        // contract:paused with actor and timestamp (#1381)
+        env.events().publish(
+            (symbol_short!("contract"), symbol_short!("paused")),
+            (admin, now),
         );
         Ok(())
     }
@@ -2655,6 +2689,11 @@ impl SolarGridContract {
         );
         env.events().publish(
             (EVT_NS, Symbol::new(&env, "contract_unpaused")),
+            (admin.clone(), now),
+        );
+        // contract:unpaused with actor and timestamp (#1381)
+        env.events().publish(
+            (symbol_short!("contract"), symbol_short!("unpaused")),
             (admin, now),
         );
         Ok(())
@@ -2740,7 +2779,139 @@ impl SolarGridContract {
     ) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
         payer.require_auth();
-        Self::pay_meter(env, meter_id, payer, amount, plan, memo)
+        Self::pay_meter(env, meter_id, payer, amount, plan, memo, None)
+    }
+
+    // ── Issue #1380: admin-configurable payment plans ────────────────────────
+
+    /// Create or update an admin-configured payment plan. Admin-only.
+    /// Emits `plan:updated` with the old (if any) and new config.
+    pub fn upsert_plan(
+        env: Env,
+        plan_id: u32,
+        name: String,
+        duration_ledgers: u32,
+        units: u64,
+        price_stroops: i128,
+    ) -> Result<PlanConfig, ContractError> {
+        Self::require_admin_action(&env, "upsert_plan", "plan")?;
+        plans::upsert(&env, plan_id, name, duration_ledgers, units, price_stroops)
+    }
+
+    // ── Issue #1382: on-chain Ostrom collective-choice rules ─────────────────
+
+    /// Register a co-owner of a shared commons resource. Admin-only.
+    pub fn add_commons_co_owner(
+        env: Env,
+        resource_id: u64,
+        co_owner: Address,
+    ) -> Result<(), ContractError> {
+        Self::require_admin_action(&env, "add_commons_co_owner", "commons")?;
+        commons_rules::add_co_owner(&env, resource_id, co_owner);
+        Ok(())
+    }
+
+    /// Registered co-owners of a commons resource.
+    pub fn get_commons_co_owners(env: Env, resource_id: u64) -> Vec<Address> {
+        commons_rules::co_owners(&env, resource_id)
+    }
+
+    /// `ProposeCommonRule`: any registered co-owner may propose a rule.
+    pub fn propose_common_rule(
+        env: Env,
+        proposer: Address,
+        resource_id: u64,
+        rule: CommonRuleKind,
+    ) -> Result<u64, ContractError> {
+        Self::require_not_paused(&env)?;
+        proposer.require_auth();
+        commons_rules::propose(&env, proposer, resource_id, rule)
+    }
+
+    /// Vote on a commons rule; passes at >50% of co-owners within 48 hours.
+    pub fn vote_common_rule(
+        env: Env,
+        voter: Address,
+        proposal_id: u64,
+        approve: bool,
+    ) -> Result<CommonRuleStatus, ContractError> {
+        Self::require_not_paused(&env)?;
+        voter.require_auth();
+        commons_rules::vote(&env, voter, proposal_id, approve)
+    }
+
+    /// Auto-reject a proposal whose 48-hour window expired without a majority.
+    pub fn finalize_common_rule(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<CommonRuleStatus, ContractError> {
+        commons_rules::finalize(&env, proposal_id)
+    }
+
+    pub fn get_common_rule_proposal(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<CommonRuleProposal, ContractError> {
+        commons_rules::get_proposal(&env, proposal_id)
+    }
+
+    /// Passed rules currently enforced for a resource.
+    pub fn get_common_rules(env: Env, resource_id: u64) -> CommonRules {
+        commons_rules::rules(&env, resource_id)
+    }
+
+    /// Request `watts` from a commons resource, enforcing passed rules
+    /// (peak quota, access hours). Returns the member's priority tier.
+    pub fn request_access(
+        env: Env,
+        member: Address,
+        resource_id: u64,
+        watts: u64,
+    ) -> Result<u32, ContractError> {
+        Self::require_not_paused(&env)?;
+        member.require_auth();
+        commons_rules::request_access(&env, member, resource_id, watts)
+    }
+
+    /// Remove an admin-configured payment plan. Admin-only.
+    pub fn delete_plan(env: Env, plan_id: u32) -> Result<(), ContractError> {
+        Self::require_admin_action(&env, "delete_plan", "plan")?;
+        plans::delete(&env, plan_id)
+    }
+
+    /// All active admin-configured plans, in insertion order.
+    pub fn get_plans(env: Env) -> Vec<PlanConfig> {
+        plans::all(&env)
+    }
+
+    /// Fetch one admin-configured plan.
+    pub fn get_plan(env: Env, plan_id: u32) -> Result<PlanConfig, ContractError> {
+        plans::get(&env, plan_id)
+    }
+
+    /// Pay for a meter using an admin-configured plan. The payer is charged
+    /// the plan's `price_stroops` and the meter is extended by the plan's
+    /// duration. Unknown `plan_id` returns `PlanNotFound`.
+    pub fn make_payment_for_plan(
+        env: Env,
+        meter_id: String,
+        payer: Address,
+        plan_id: u32,
+        memo: Option<String>,
+    ) -> Result<(), ContractError> {
+        Self::require_not_paused(&env)?;
+        let plan = plans::get(&env, plan_id)?;
+        payer.require_auth();
+        let duration = plans::duration_secs(&plan);
+        Self::pay_meter(
+            env,
+            meter_id,
+            payer,
+            plan.price_stroops,
+            PaymentPlan::Custom(plan_id),
+            memo,
+            Some(duration),
+        )
     }
 
     /// Payment logic shared by `make_payment` and `batch_pay_group`. Callers
@@ -2754,6 +2925,7 @@ impl SolarGridContract {
         amount: i128,
         plan: PaymentPlan,
         memo: Option<String>,
+        duration_override: Option<u64>,
     ) -> Result<(), ContractError> {
         if Self::pause_is_active(&env) {
             return Err(ContractError::ContractPaused);
@@ -2792,7 +2964,8 @@ impl SolarGridContract {
         // yet expired) on the same plan, the new duration extends the
         // existing `expires_at` instead of resetting from `now`, so
         // consecutive payments accumulate service time incrementally.
-        let duration = calculate_prorated_duration(amount, &plan);
+        let duration = duration_override
+            .unwrap_or_else(|| calculate_prorated_duration(amount, &plan));
         let expires_at = if duration == u64::MAX {
             // UsageBased: no time expiry — use max sentinel value
             u64::MAX
@@ -5859,7 +6032,7 @@ impl SolarGridContract {
         let group: MeterGroup = env.storage().persistent().get(&DataKey::MeterGroup(group_id)).ok_or(ContractError::MeterGroupNotFound)?;
         if group.meter_ids.len() == 0 || amount <= 0 { return Err(ContractError::InvalidAmount); }
         payer.require_auth(); let count = i128::from(group.meter_ids.len()); let share = amount / count; let mut remainder = amount % count; let mut paid = Vec::new(&env);
-        for id in group.meter_ids.iter() { let part = share + if remainder > 0 { remainder -= 1; 1 } else { 0 }; Self::pay_meter(env.clone(), id.clone(), payer.clone(), part, plan.clone(), memo.clone())?; paid.push_back(id); } Ok(paid)
+        for id in group.meter_ids.iter() { let part = share + if remainder > 0 { remainder -= 1; 1 } else { 0 }; Self::pay_meter(env.clone(), id.clone(), payer.clone(), part, plan.clone(), memo.clone(), None)?; paid.push_back(id); } Ok(paid)
     }
     pub fn set_referral_bonus_percent(env: Env, percent: u32) -> Result<(), ContractError> {
         Self::require_not_paused(&env)?;
