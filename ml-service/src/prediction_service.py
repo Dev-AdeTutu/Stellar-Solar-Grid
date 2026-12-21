@@ -40,6 +40,9 @@ prediction_latency = Histogram(
 
 # Initialize Flask app
 app = Flask(__name__)
+
+from generation_forecast import generation_bp
+app.register_blueprint(generation_bp)
 CORS(app)
 
 # Global model instance
