@@ -198,13 +198,13 @@ fn freeze_blocks_payments_until_oracle_cosigned_unfreeze() {
     assert!(fx.client.is_frozen());
     assert_eq!(
         fx.client
-            .try_make_payment(&meter, &owner, &100, &PaymentPlan::Daily, &None),
+            .try_make_payment(&meter, &owner, &100, &PaymentPlan::Daily, &None, &0u64),
         Err(Ok(ContractError::ContractFrozen))
     );
     fx.client.unfreeze_contract();
     assert!(!fx.client.is_frozen());
     fx.client
-        .make_payment(&meter, &owner, &100, &PaymentPlan::Daily, &None);
+        .make_payment(&meter, &owner, &100, &PaymentPlan::Daily, &None, &0u64);
 }
 
 #[test]

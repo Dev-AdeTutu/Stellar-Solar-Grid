@@ -142,6 +142,7 @@ import { p2pTradingRouter } from "./routes/p2pTrading.js";
 import { startOfferExpiryJob } from "./lib/offerExpiryJob.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
 import { adminAlertsRouter } from "./routes/adminAlerts.js";
+import { adminMqttDlqRouter } from "./routes/adminMqttDlq.js";
 import { paymentHistoryRouter } from "./routes/paymentHistory.js";
 import { adminHealthReportsRouter } from "./routes/adminHealthReports.js";
 import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";

@@ -3,14 +3,17 @@
  *
  *   GET   /api/shadows/:meterId           — desired, reported, delta and online status
  *   PATCH /api/shadows/:meterId/desired   — update desired state
- *   PATCH /api/shadows/:meterId/reported  — device reports state (?strategy=desired_wins|reported_wins|latest_wins)
+ *   PATCH /api/shadows/:meterId/reported  — device reports state (?strategy= overrides SHADOW_CONFLICT_STRATEGY, #1376)
  *   POST  /api/shadows/:meterId/sync      — meter came online; returns delta to apply
  *   POST  /api/shadows/:meterId/offline   — mark meter offline
  *   GET   /api/shadows/:meterId/history   — state change history (newest first)
  */
 import { Router } from "express";
 import {
+  CONFLICT_STRATEGIES,
   delta,
+  getConfiguredConflictStrategy,
+  isConflictStrategy,
   getHistory,
   getShadow,
   markOffline,
@@ -20,8 +23,6 @@ import {
   type ConflictStrategy,
 } from "../lib/shadows.js";
 
-const STRATEGIES = new Set<ConflictStrategy>(["desired_wins", "reported_wins", "latest_wins"]);
-
 function isPatch(body: unknown): body is Record<string, unknown> {
   return !!body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).length > 0;
 }
@@ -30,7 +31,7 @@ export const shadowsRouter = Router();
 
 shadowsRouter.get("/:meterId", (req, res) => {
   const s = getShadow(req.params.meterId);
-  res.json({ meterId: s.meterId, desired: s.desired, reported: s.reported, delta: delta(s.meterId), version: s.version, online: s.online, lastSeenAt: s.lastSeenAt });
+  res.json({ meterId: s.meterId, desired: s.desired, reported: s.reported, delta: delta(s.meterId), version: s.version, online: s.online, lastSeenAt: s.lastSeenAt, conflictStrategy: getConfiguredConflictStrategy() });
 });
 
 shadowsRouter.patch("/:meterId/desired", (req, res) => {
@@ -40,8 +41,11 @@ shadowsRouter.patch("/:meterId/desired", (req, res) => {
 
 shadowsRouter.patch("/:meterId/reported", (req, res) => {
   if (!isPatch(req.body)) return res.status(400).json({ error: "body must be a non-empty object" });
-  const strategy = (req.query.strategy as ConflictStrategy | undefined) ?? "desired_wins";
-  if (!STRATEGIES.has(strategy)) return res.status(400).json({ error: `strategy must be one of ${[...STRATEGIES].join(", ")}` });
+  const requested = req.query.strategy;
+  if (requested !== undefined && !isConflictStrategy(requested)) {
+    return res.status(400).json({ error: `strategy must be one of ${CONFLICT_STRATEGIES.join(", ")}` });
+  }
+  const strategy: ConflictStrategy = (requested as ConflictStrategy | undefined) ?? getConfiguredConflictStrategy();
   res.json(updateReported(req.params.meterId, req.body, strategy));
 });
 

@@ -87,6 +87,18 @@ components:
   schemas:
     # ── Common ────────────────────────────────────────────────────────────────
 
+    MqttDlqEntry:
+      type: object
+      description: Unprocessable MQTT payload held in the dead-letter queue (#1375).
+      properties:
+        id: { type: integer }
+        topic: { type: string }
+        raw_payload: { type: string }
+        error: { type: string }
+        received_at: { type: string, format: date-time }
+        retried_at: { type: string, format: date-time, nullable: true }
+        retry_count: { type: integer }
+
     EnergyForecastModel:
       type: [object, "null"]
       properties:
@@ -1335,6 +1347,68 @@ paths:
       responses:
         "200": { description: Alerts resolved }
         "422": { description: Missing/invalid alert_ids or reason }
+  /api/admin/mqtt/dlq:
+    get:
+      summary: List MQTT dead-letter queue entries (#1375)
+      description: Payloads that failed JSON parsing or schema validation, newest first (received_at desc).
+      operationId: listMqttDlq
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 50 } }
+        - { name: offset, in: query, required: false, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200":
+          description: Page of DLQ entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries: { type: array, items: { $ref: "#/components/schemas/MqttDlqEntry" } }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+                  alertThreshold: { type: integer }
+        "400": { description: Invalid limit or offset }
+        "401": { description: Missing or invalid admin credentials }
+  /api/admin/mqtt/dlq/{id}/retry:
+    post:
+      summary: Replay a DLQ payload through the full MQTT processing pipeline (#1375)
+      operationId: retryMqttDlqEntry
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        "200":
+          description: Payload processed successfully; retried_at and retry_count updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  error: { type: string, nullable: true }
+                  entry: { $ref: "#/components/schemas/MqttDlqEntry" }
+        "400": { description: Invalid id }
+        "404": { description: DLQ entry not found }
+        "422": { description: Payload rejected again; error, retried_at and retry_count updated }
+  /api/admin/mqtt/dlq/{id}:
+    delete:
+      summary: Discard a DLQ entry after root-cause analysis (#1375)
+      operationId: deleteMqttDlqEntry
+      tags: [Admin]
+      security:
+        - AdminKey: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        "204": { description: Entry deleted }
+        "400": { description: Invalid id }
+        "404": { description: DLQ entry not found }
   /api/meters/{id}/balance:
     get:
       summary: Live meter balance

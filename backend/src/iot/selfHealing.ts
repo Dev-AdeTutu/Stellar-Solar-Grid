@@ -19,6 +19,7 @@ import { getMqttClient, isMqttConnected } from './mqttClient.js';
 import { recordAuditEvent } from '../lib/audit.js';
 import { recordMeterEventSafely } from '../lib/meterEvents.js';
 import { getIoTBridgeHeartbeatLastSeen, isIoTBridgeStarted, restartIoTBridge } from './bridge.js';
+import { startRecoveryVerification } from './recoveryVerification.js';
 
 export type HealthCheckStatus = 'healthy' | 'degraded' | 'critical';
 
@@ -289,7 +290,13 @@ async function handleFailedHealthCheck(check: HealthCheck): Promise<void> {
   if (action.success) {
     // Reset attempt counter on success
     recoveryAttempts.delete(issueKey);
-    logger.info('Recovery successful', { check, action });
+    logger.info('Recovery command acknowledged', { check, action });
+    // #1377: an acknowledged command is not proof the meter works again. Open a
+    // RECOVERY_VERIFY_TIMEOUT_MS window that requires a heartbeat AND a usage
+    // payload; otherwise the recovery is marked unverified and escalated.
+    if (action.type === 'restart_service' || action.type === 'reconnect_network' || action.type === 'restart_mqtt') {
+      startRecoveryVerification({ meterId: check.meterId, action: `${action.type}:${action.target}`, commandAt: action.timestamp });
+    }
   } else {
     // Increment attempt counter on failure
     recoveryAttempts.set(issueKey, attempts + 1);

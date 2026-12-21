@@ -9,7 +9,7 @@ import { useToast } from "@/components/ToastProvider";
 import { useWalletStore } from "@/store/walletStore";
 import { usePaymentStore } from "@/store/paymentStore";
 import { useOffline } from "@/hooks/useOffline";
-import { makePayment, makeDelegatedPayment, getDelegates } from "@/services/meterService";
+import { makePayment, makeDelegatedPayment, getDelegates, generatePaymentNonce } from "@/services/meterService";
 import { parseWalletError } from "@/lib/errors";
 import { env } from "@/lib/env";
 import { fetchPlans, makePaymentForPlan, SECONDS_PER_LEDGER, type PlanConfig } from "@/lib/contract";
@@ -211,6 +211,11 @@ export default function PayPage() {
   // `await` or state update, so a second call in the same tick is rejected
   // immediately regardless of render timing.
   const isSubmittingRef = useRef(false);
+  // Issue #1379: nonce for the in-flight payment. Generated with Date.now()
+  // before the first make_payment call and reused when the user retries the
+  // same payment after a failure/timeout, so a submission that actually landed
+  // is rejected on-chain as DuplicatePayment instead of charging twice.
+  const paymentNonceRef = useRef<{ key: string; nonce: number } | null>(null);
 
   async function confirmPayment() {
     if (isSubmittingRef.current) return;
@@ -238,6 +243,11 @@ export default function PayPage() {
     setTxHash(null);
 
     const amountNum = parseFloat(amount);
+    const paymentKey = `${meterId.trim()}|${amountNum}|${plan}|${memo ?? ""}`;
+    if (!paymentNonceRef.current || paymentNonceRef.current.key !== paymentKey) {
+      paymentNonceRef.current = { key: paymentKey, nonce: generatePaymentNonce() };
+    }
+    const paymentNonce = paymentNonceRef.current.nonce;
     try {
       // Issue #981: route through the delegated payment entry point when the
       // connected wallet is an authorized delegate rather than the owner.
