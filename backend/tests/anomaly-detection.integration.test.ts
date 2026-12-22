@@ -136,3 +136,49 @@ describe("training data and retraining (#1398)", () => {
     expect(counts.trained).toBe(1);
   });
 });
+
+describe("anomaly timeline filter (#1398)", () => {
+  it("returns only consumption_anomaly events for the anomalies endpoint, newest first", () => {
+    meterEvents.recordMeterEvent({ meterId: "meter-filter", eventType: "payment", payload: { amount: 1 } });
+    meterEvents.recordMeterEvent({
+      meterId: "meter-filter",
+      eventType: "consumption_anomaly",
+      dedupeKey: "anomaly:meter-filter:a",
+      payload: { anomaly_score: 0.9, expected_range: [0, 1], threshold: 0.65, energy_kwh: 5, hour: "2026-03-10T12:00:00.000Z" },
+    });
+    meterEvents.recordMeterEvent({ meterId: "meter-filter", eventType: "tamper_alert", payload: {} });
+    meterEvents.recordMeterEvent({
+      meterId: "meter-filter",
+      eventType: "consumption_anomaly",
+      dedupeKey: "anomaly:meter-filter:b",
+      payload: { anomaly_score: 0.8, expected_range: [0, 2], threshold: 0.65, energy_kwh: 4, hour: "2026-03-10T13:00:00.000Z" },
+    });
+
+    const page = meterEvents.getMeterEvents({ meterId: "meter-filter", limit: 10, eventType: "consumption_anomaly" });
+    expect(page.events.map((e) => e.event_type)).toEqual(["consumption_anomaly", "consumption_anomaly"]);
+    expect(page.events[0].payload).toMatchObject({ energy_kwh: 4 });
+    expect(page.hasMore).toBe(false);
+  });
+
+  it("pages through anomalies with the cursor", () => {
+    for (let i = 0; i < 3; i++) {
+      meterEvents.recordMeterEvent({
+        meterId: "meter-page",
+        eventType: "consumption_anomaly",
+        dedupeKey: `anomaly:meter-page:${i}`,
+        payload: { anomaly_score: 0.9, energy_kwh: i },
+      });
+    }
+    const first = meterEvents.getMeterEvents({ meterId: "meter-page", limit: 2, eventType: "consumption_anomaly" });
+    expect(first.events).toHaveLength(2);
+    expect(first.hasMore).toBe(true);
+    const second = meterEvents.getMeterEvents({
+      meterId: "meter-page",
+      limit: 2,
+      eventType: "consumption_anomaly",
+      before: first.nextCursor ?? undefined,
+    });
+    expect(second.events).toHaveLength(1);
+    expect(second.hasMore).toBe(false);
+  });
+});
