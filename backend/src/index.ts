@@ -148,6 +148,7 @@ import { paymentHistoryRouter } from "./routes/paymentHistory.js";
 import { adminHealthReportsRouter } from "./routes/adminHealthReports.js";
 import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";
 import { startAnomalyRetraining } from "./lib/anomalyDetection.js";
+import { createMeterAnomaliesRouter } from "./routes/meterAnomalies.js";
 import { startPricingScheduler } from "./lib/dynamicPricing.js";
 // Issue #696: Import idempotency cleanup for graceful shutdown
 import { _stopEvictionTimer } from "./middleware/idempotency.js";
@@ -300,6 +301,8 @@ app.use("/api/users", writeLimiter, creditScoreRouter);
 app.use("/api/meters", predictionRouter);
 // #982: weather-aware forecast endpoint (GET /api/meters/:meterId/forecast)
 app.use("/api/meters", createWeatherForecastRouter());
+// #1398: flagged consumption hours (GET /api/meters/:id/anomalies)
+app.use("/api/meters", createMeterAnomaliesRouter());
 // #983: appliance breakdown endpoint (GET /api/meters/:meterId/appliances)
 app.use("/api/meters", createApplianceRouter());
 startHealthMonitor();
