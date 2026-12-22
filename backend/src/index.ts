@@ -147,6 +147,7 @@ import { adminMqttDlqRouter } from "./routes/adminMqttDlq.js";
 import { paymentHistoryRouter } from "./routes/paymentHistory.js";
 import { adminHealthReportsRouter } from "./routes/adminHealthReports.js";
 import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";
+import { startAnomalyRetraining } from "./lib/anomalyDetection.js";
 import { startPricingScheduler } from "./lib/dynamicPricing.js";
 // Issue #696: Import idempotency cleanup for graceful shutdown
 import { _stopEvictionTimer } from "./middleware/idempotency.js";
@@ -550,6 +551,7 @@ useServer(
 httpServer.listen(PORT, () => {
   logger.info({ port: PORT, network: process.env.STELLAR_NETWORK ?? "testnet" }, "SolarGrid backend started");
   startUsageEventRetryWorker();
+  startAnomalyRetraining();
   startWeeklyHealthDigestScheduler();
   logger.info("SolarGrid backend listening", { port: PORT });
   startLimitWatcher(stellarService);

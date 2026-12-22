@@ -11,6 +11,7 @@ export const FLEET_EVENT_TYPES = [
   "meter_deactivated",
   "tamper_alert",
   "heartbeat_failure",
+  "consumption_anomaly",
 ] as const;
 
 export type FleetEventType = (typeof FLEET_EVENT_TYPES)[number];

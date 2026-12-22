@@ -14,7 +14,8 @@ export type MeterEventType =
   | "shadow_flush"
   | "shadow_conflict"
   | "self_healing_recovery"
-  | "self_healing_escalation";
+  | "self_healing_escalation"
+  | "consumption_anomaly";
 
 export type MeterEvent = {
   id: number;
@@ -107,6 +108,7 @@ const FLEET_EVENT_MAP: Partial<Record<MeterEventType, FleetEventType>> = {
   payment: "payment_confirmed",
   deactivation: "meter_deactivated",
   tamper_alert: "tamper_alert",
+  consumption_anomaly: "consumption_anomaly",
 };
 
 function fleetSummary(type: MeterEventType, meterId: string, payload?: Record<string, unknown>): string {
@@ -117,6 +119,8 @@ function fleetSummary(type: MeterEventType, meterId: string, payload?: Record<st
       return `Meter ${meterId} deactivated`;
     case "tamper_alert":
       return `Tamper alert on meter ${meterId}${payload?.reason ? `: ${String(payload.reason)}` : ""}`;
+    case "consumption_anomaly":
+      return `Unusual consumption on meter ${meterId}${payload?.energy_kwh !== undefined ? ` (${String(payload.energy_kwh)} kWh)` : ""}`;
     default:
       return `${type} on meter ${meterId}`;
   }
@@ -132,7 +136,7 @@ export function recordMeterEventSafely(input: Parameters<typeof recordMeterEvent
   }
 }
 
-export function getMeterEvents(input: { meterId: string; limit?: number; before?: string }): {
+export function getMeterEvents(input: { meterId: string; limit?: number; before?: string; eventType?: MeterEventType }): {
   events: MeterEvent[];
   nextCursor: string | null;
   hasMore: boolean;
@@ -140,9 +144,11 @@ export function getMeterEvents(input: { meterId: string; limit?: number; before?
   const limit = Math.min(100, Math.max(1, Math.floor(input.limit ?? 50)));
   const beforeId = input.before ? decodeMeterEventCursor(input.before) : null;
   if (input.before && beforeId === null) throw new Error("Invalid before cursor");
+  const typeFilter = input.eventType ? " AND event_type = ?" : "";
+  const typeArgs: unknown[] = input.eventType ? [input.eventType] : [];
   const rows = (beforeId === null
-    ? pool.primaryDb().prepare("SELECT * FROM meter_events WHERE meter_id = ? ORDER BY id DESC LIMIT ?").all(input.meterId, limit + 1)
-    : pool.primaryDb().prepare("SELECT * FROM meter_events WHERE meter_id = ? AND id < ? ORDER BY id DESC LIMIT ?").all(input.meterId, beforeId, limit + 1)) as MeterEventRow[];
+    ? pool.primaryDb().prepare(`SELECT * FROM meter_events WHERE meter_id = ?${typeFilter} ORDER BY id DESC LIMIT ?`).all(input.meterId, ...typeArgs, limit + 1)
+    : pool.primaryDb().prepare(`SELECT * FROM meter_events WHERE meter_id = ?${typeFilter} AND id < ? ORDER BY id DESC LIMIT ?`).all(input.meterId, ...typeArgs, beforeId, limit + 1)) as MeterEventRow[];
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit).map(decodeRow);
   return { events: page, nextCursor: hasMore && page.length ? encodeCursor(page[page.length - 1].id) : null, hasMore };

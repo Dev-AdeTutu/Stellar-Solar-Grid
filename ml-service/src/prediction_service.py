@@ -43,6 +43,9 @@ app = Flask(__name__)
 
 from generation_forecast import generation_bp
 app.register_blueprint(generation_bp)
+
+from anomaly_service import anomaly_bp
+app.register_blueprint(anomaly_bp)
 CORS(app)
 
 # Global model instance

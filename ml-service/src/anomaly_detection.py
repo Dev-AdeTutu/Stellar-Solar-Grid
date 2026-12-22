@@ -15,9 +15,9 @@ score and a range-excess score. The range-excess score is
 1 - exp(-excess), where excess is the distance outside the meter's observed
 5th-95th percentile range, measured in units of that range's width.
 
-Not included here (see the PR): the backend event write, the
-GET /api/meters/:id/anomalies endpoint, weekly retraining, and the labelled
-fault set needed to measure precision and recall.
+HTTP routes are in anomaly_service.py; the backend writes flagged hours to
+meter_events and retrains weekly. Precision and recall are not measured here:
+that needs a labelled fault set.
 """
 
 from __future__ import annotations
