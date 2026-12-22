@@ -44,7 +44,8 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { publishMeterBalanceUpdated } from "../graphql/balanceEvents.js";
 import { mqttMessages, activeMeters, paymentVolume, mqttReconnectExhausted, contractEventsProcessed } from "../lib/metrics.js";
 import { recordFrequencyReading, setFrequencyRelaySender } from "../lib/frequencyRegulation.js";
-import { verifyMeterLocation } from "../lib/geofencing.js";
+import { verifyMeterLocation, getGeofence, geofenceRadiusMeters } from "../lib/geofencing.js";
+import { recordMeterEventSafely } from "../lib/meterEvents.js";
 import {
   runEdgeInference,
   flushEdgeResults,
@@ -342,7 +343,45 @@ export function handleGridServiceTelemetryTopic(topic: string, payload: Buffer):
       return true;
     }
     if (segments[3] === "location") {
-      verifyMeterLocation({ meterId, latitude: Number(data.latitude), longitude: Number(data.longitude) });
+      const latitude = Number(data.latitude);
+      const longitude = Number(data.longitude);
+      const verification = verifyMeterLocation({ meterId, latitude, longitude });
+      if (!verification.withinGeofence) {
+        // #1374: GPS drift outside the registered boundary — alert + audit.
+        const fence = getGeofence(meterId);
+        const registered = fence
+          ? { latitude: fence.latitude, longitude: fence.longitude }
+          : null;
+        const current = { latitude, longitude };
+        recordMeterEventSafely({
+          meterId,
+          eventType: "geofence_breach",
+          payload: {
+            registered_lat: registered?.latitude ?? null,
+            registered_lng: registered?.longitude ?? null,
+            current_lat: current.latitude,
+            current_lng: current.longitude,
+            distance_m: verification.distanceMeters,
+            radius_m: fence?.radiusMeters ?? geofenceRadiusMeters(),
+          },
+        });
+        try {
+          getMqttClient()?.publish(
+            `solargrid/meters/${meterId}/alerts`,
+            JSON.stringify({
+              type: "geofence_breach",
+              meterId,
+              registered_location: registered,
+              current_location: current,
+              distance_m: verification.distanceMeters,
+              radius_m: fence?.radiusMeters ?? geofenceRadiusMeters(),
+              timestamp: Date.now(),
+            }),
+          );
+        } catch (err) {
+          logger.error("Geofence breach alert publish failed", { meterId, err });
+        }
+      }
       return true;
     }
     if (segments[3] === "dr") {

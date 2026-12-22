@@ -14,7 +14,8 @@ export type MeterEventType =
   | "shadow_flush"
   | "shadow_conflict"
   | "self_healing_recovery"
-  | "self_healing_escalation";
+  | "self_healing_escalation"
+  | "geofence_breach";
 
 export type MeterEvent = {
   id: number;
