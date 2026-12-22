@@ -9,6 +9,7 @@ import { getMqttClient } from "../iot/mqttClient.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { recordMeterEventSafely } from "./meterEvents.js";
 import { getMeterLocationIndex } from "./meterMetadataIndex.js";
+import { auditLog } from "./audit.js";
 
 export type TamperEvent = {
   id: number;
@@ -94,7 +95,10 @@ export type SustainedTamperPayload = {
  */
 export async function deliverTamperWebhook(url: string, payload: SustainedTamperPayload): Promise<boolean> {
   const body = JSON.stringify(payload);
+  let attemptsUsed = 0;
+  let delivered = false;
   for (let attempt = 1; attempt <= TAMPER_WEBHOOK_ATTEMPTS; attempt++) {
+    attemptsUsed = attempt;
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -102,7 +106,10 @@ export async function deliverTamperWebhook(url: string, payload: SustainedTamper
         body,
         signal: AbortSignal.timeout(10_000),
       });
-      if (res.ok) return true;
+      if (res.ok) {
+        delivered = true;
+        break;
+      }
       logger.warn("Tamper webhook returned non-2xx", { meterId: payload.meter_id, status: res.status, attempt });
     } catch (error) {
       logger.warn("Tamper webhook delivery failed", { meterId: payload.meter_id, attempt, error });
@@ -111,7 +118,30 @@ export async function deliverTamperWebhook(url: string, payload: SustainedTamper
       await new Promise((resolve) => setTimeout(resolve, TAMPER_WEBHOOK_BASE_DELAY_MS * 2 ** (attempt - 1)));
     }
   }
-  return false;
+  // Every sustained-tamper dispatch is recorded in the audit trail (#1293).
+  // Query strings are stripped so signed URL tokens never land in the log.
+  let target = url;
+  try { const parsed = new URL(url); target = `${parsed.origin}${parsed.pathname}`; } catch { /* keep raw URL */ }
+  auditLog({
+    timestamp: new Date().toISOString(),
+    method: "POST",
+    path: "/webhooks/tamper",
+    params: {
+      action: "tamper:sustained_webhook_dispatch",
+      meter_id: payload.meter_id,
+      count: payload.count,
+      first_seen: payload.first_seen,
+      last_seen: payload.last_seen,
+      location: payload.location,
+      target,
+      attempts: attemptsUsed,
+      delivered,
+    },
+    ip: "system",
+    keyHint: "system",
+    providerId: null,
+  });
+  return delivered;
 }
 
 /**
