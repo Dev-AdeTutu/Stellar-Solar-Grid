@@ -109,6 +109,7 @@ import { startResilienceMonitor } from "./lib/gridResilience.js";
 import { gridResilienceRouter } from "./routes/gridResilience.js";
 import { privacyRouter } from "./routes/privacy.js";
 import { sendRelayCommand, startIoTBridge, stopIoTBridge } from "./iot/bridge.js";
+import { isMqttConnected, isMqttBrokerHealthy } from "./iot/mqttClient.js";
 import { startLimitWatcher } from "./iot/limitWatcher.js";
 import { startScheduleExecutor } from "./iot/scheduleExecutor.js";
 import { startSelfHealing, stopSelfHealing } from "./iot/selfHealing.js";
@@ -514,7 +515,9 @@ app.get('/api/meters/:meterId/firmware', (req: Request, res: Response) => {
 app.get('/api/health', async (_req: Request, res: Response) => {
   // #1381 — surface the on-chain emergency pause flag (null if RPC unreachable).
   const contractPaused = await getContractPaused(stellarService);
-  res.json({ status: 'ok', contractPaused });
+  // #1302: surface MQTT broker health from the PING/PONG probe.
+  const mqttHealthy = isMqttBrokerHealthy();
+  res.json({ status: 'ok', contractPaused, mqtt: { connected: isMqttConnected(), healthy: mqttHealthy } });
 });
 
 const httpServer = createServer(app);
