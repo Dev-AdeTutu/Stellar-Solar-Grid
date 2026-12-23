@@ -101,3 +101,135 @@ jobs:
           fi
         env:
           MAX_WASM_BYTES: ${{ vars.MAX_WASM_BYTES || '102400' }}
+
+  wasm-size-regression:
+    name: WASM size regression gate
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: contracts
+      - name: Build PR WASM
+        run: cd contracts && cargo build --target wasm32v1-none --release
+      - name: Record PR WASM size
+        id: pr
+        run: |
+          WASM_FILE="contracts/target/wasm32v1-none/release/solar_grid.wasm"
+          SIZE=$(wc -c < "$WASM_FILE")
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "PR WASM size: $SIZE bytes"
+      - name: Build base WASM
+        id: base
+        run: |
+          BASE_REF="${{ github.event.pull_request.base.sha }}"
+          if ! git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+            echo "Base commit $BASE_REF not available; skipping regression gate."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git worktree add --detach ../base-wasm "$BASE_REF"
+          cd ../base-wasm/contracts
+          if [ ! -f Cargo.toml ]; then
+            echo "Base branch has no contracts workspace; skipping regression gate."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cargo build --target wasm32v1-none --release
+          WASM_FILE="target/wasm32v1-none/release/solar_grid.wasm"
+          if [ ! -f "$WASM_FILE" ]; then
+            echo "Base branch does not build solar_grid.wasm; skipping regression gate."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SIZE=$(wc -c < "$WASM_FILE")
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "Base WASM size: $SIZE bytes"
+      - name: Compare WASM size against base
+        id: compare
+        if: steps.base.outputs.available == 'true'
+        run: |
+          OLD_SIZE="${{ steps.base.outputs.size }}"
+          NEW_SIZE="${{ steps.pr.outputs.size }}"
+          DELTA=$((NEW_SIZE - OLD_SIZE))
+          if [ "$OLD_SIZE" -gt 0 ]; then
+            GROWTH_PCT=$(awk -v old="$OLD_SIZE" -v new="$NEW_SIZE" 'BEGIN { printf "%.2f", (new - old) * 100 / old }')
+          else
+            GROWTH_PCT="0.00"
+          fi
+          echo "old=$OLD_SIZE" >> "$GITHUB_OUTPUT"
+          echo "new=$NEW_SIZE" >> "$GITHUB_OUTPUT"
+          echo "delta=$DELTA" >> "$GITHUB_OUTPUT"
+          echo "growth=$GROWTH_PCT" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### WASM Size Regression Gate"
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Base size | $OLD_SIZE bytes |"
+            echo "| PR size | $NEW_SIZE bytes |"
+            echo "| Delta | $DELTA bytes |"
+            echo "| Growth | ${GROWTH_PCT}% |"
+            echo "| Threshold | ${WASM_GROWTH_THRESHOLD_PCT}% |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if awk -v g="$GROWTH_PCT" -v t="$WASM_GROWTH_THRESHOLD_PCT" 'BEGIN { exit !(g > t) }'; then
+            echo "status=fail" >> "$GITHUB_OUTPUT"
+            echo ":x: **Failure:** WASM size grew by ${GROWTH_PCT}%, exceeding the ${WASM_GROWTH_THRESHOLD_PCT}% threshold."
+            exit 1
+          fi
+          echo "status=pass" >> "$GITHUB_OUTPUT"
+          echo ":white_check_mark: **Success:** WASM size growth (${GROWTH_PCT}%) is within the ${WASM_GROWTH_THRESHOLD_PCT}% threshold."
+        env:
+          WASM_GROWTH_THRESHOLD_PCT: ${{ vars.WASM_GROWTH_THRESHOLD_PCT || '5' }}
+      - name: Post PR comment
+        if: always() && steps.base.outputs.available == 'true'
+        uses: actions/github-script@v7
+        env:
+          OLD_SIZE: ${{ steps.compare.outputs.old }}
+          NEW_SIZE: ${{ steps.compare.outputs.new }}
+          DELTA: ${{ steps.compare.outputs.delta }}
+          GROWTH_PCT: ${{ steps.compare.outputs.growth }}
+          STATUS: ${{ steps.compare.outputs.status }}
+          THRESHOLD: ${{ vars.WASM_GROWTH_THRESHOLD_PCT || '5' }}
+        with:
+          script: |
+            const oldSize = process.env.OLD_SIZE;
+            const newSize = process.env.NEW_SIZE;
+            const delta = process.env.DELTA;
+            const growth = process.env.GROWTH_PCT;
+            const threshold = process.env.THRESHOLD;
+            const status = process.env.STATUS;
+            const icon = status === 'fail' ? ':x:' : ':white_check_mark:';
+            const body = [
+              '### WASM Size Regression Gate',
+              '',
+              '| Metric | Value |',
+              '| --- | --- |',
+              `| Base size | ${oldSize} bytes |`,
+              `| PR size | ${newSize} bytes |`,
+              `| Delta | ${delta} bytes |`,
+              `| Growth | ${growth}% |`,
+              `| Threshold | ${threshold}% |`,
+              '',
+              `${icon} ${status === 'fail' ? 'Growth exceeds threshold' : 'Within threshold'}`,
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+      - name: Skip notice
+        if: steps.base.outputs.available != 'true'
+        run: echo "WASM size regression gate skipped (no comparable base build)." >> "$GITHUB_STEP_SUMMARY"

@@ -18,3 +18,23 @@
     background-position: 200% 0;
   }
 }
+
+/* Dark-mode shimmer variant (#1392): explicit dark palette so the shimmer
+   stays visible when the theme is toggled via class or data-theme. */
+:global(:root.dark) .skeleton,
+:global(:root[data-theme='dark']) .skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--color-skeleton-base, #1c2b3a) 25%,
+    var(--color-skeleton-highlight, #243447) 50%,
+    var(--color-skeleton-base, #1c2b3a) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.5s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton {
+    animation: none;
+  }
+}
