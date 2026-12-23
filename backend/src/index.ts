@@ -140,18 +140,21 @@ import { exportRouter } from "./routes/export.js";
 import { pricingRouter } from "./routes/pricing.js";
 import { carbonCreditsRouter } from "./routes/carbonCredits.js";
 import { p2pTradingRouter } from "./routes/p2pTrading.js";
-import { startOfferExpiryJob } from "./lib/offerExpiryJob.js";
+import { startOfferExpiryJob, handleOrderExpired } from "./lib/offerExpiryJob.js";
+import { tradeEvents } from "./lib/p2pTrading.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
 import { adminAlertsRouter } from "./routes/adminAlerts.js";
 import { adminMqttDlqRouter } from "./routes/adminMqttDlq.js";
 import { paymentHistoryRouter } from "./routes/paymentHistory.js";
 import { adminHealthReportsRouter } from "./routes/adminHealthReports.js";
 import { startWeeklyHealthDigestScheduler } from "./lib/healthDigest.js";
+import { startAnomalyRetraining } from "./lib/anomalyDetection.js";
+import { createMeterAnomaliesRouter } from "./routes/meterAnomalies.js";
 import { startPricingScheduler } from "./lib/dynamicPricing.js";
 // Issue #696: Import idempotency cleanup for graceful shutdown
 import { _stopEvictionTimer } from "./middleware/idempotency.js";
 import { buildHealthResponse } from "./lib/health.js";
-import { isCorsOriginAllowed, parseCorsOrigins } from "./config/cors.js";
+import { buildCorsConfig, isCorsOriginAllowedByConfig } from "./config/cors.js";
 import { startTheftMonitor } from "./lib/theftDetection.js";
 import { workOrdersRouter } from "./routes/workOrders.js";
 import { surveysRouter } from "./routes/surveys.js";
@@ -218,14 +221,30 @@ const PORT = process.env.PORT ?? 3001;
 const BODY_LIMIT = process.env.REQUEST_BODY_LIMIT ?? "100kb";
 const STARTED_AT = Date.now();
 
+const corsConfig = buildCorsConfig({
+  origins: process.env.FRONTEND_ORIGINS ?? process.env.CORS_ORIGINS ?? process.env.FRONTEND_ORIGIN,
+  pattern: process.env.FRONTEND_ORIGIN_PATTERN,
+  isProduction: process.env.NODE_ENV === "production",
+  warn: (message) => logger.warn(message),
+});
+
 const app = express();
-app.use(cors({ exposedHeaders: [
+app.use(cors({
+  origin: (origin, callback) => {
+    if (isCorsOriginAllowedByConfig(origin, corsConfig)) {
+      callback(null, true);
+    } else {
+      callback(new Error(`Origin ${origin} is not allowed by CORS`));
+    }
+  },
+  exposedHeaders: [
   "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
   "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
   "X-RateLimit-Policy", "Retry-After",
   // #1384: API versioning headers
   "API-Version", "Deprecation", "Sunset", "Link",
-] }));
+  ],
+}));
 // #1384: /api/v1/* and /api/v2/* are rewritten to the /api/* routers below;
 // v1 (and the unversioned alias) get Deprecation/Sunset headers, v2 gets the
 // ISO-8601 / snake_case / {data, meta} response shape.
@@ -299,6 +318,8 @@ app.use("/api/users", writeLimiter, creditScoreRouter);
 app.use("/api/meters", predictionRouter);
 // #982: weather-aware forecast endpoint (GET /api/meters/:meterId/forecast)
 app.use("/api/meters", createWeatherForecastRouter());
+// #1398: flagged consumption hours (GET /api/meters/:id/anomalies)
+app.use("/api/meters", createMeterAnomaliesRouter());
 // #983: appliance breakdown endpoint (GET /api/meters/:meterId/appliances)
 app.use("/api/meters", createApplianceRouter());
 startHealthMonitor();
@@ -550,6 +571,7 @@ useServer(
 httpServer.listen(PORT, () => {
   logger.info({ port: PORT, network: process.env.STELLAR_NETWORK ?? "testnet" }, "SolarGrid backend started");
   startUsageEventRetryWorker();
+  startAnomalyRetraining();
   startWeeklyHealthDigestScheduler();
   logger.info("SolarGrid backend listening", { port: PORT });
   startLimitWatcher(stellarService);
@@ -579,6 +601,7 @@ httpServer.listen(PORT, () => {
   console.log(`Backend listening on port ${PORT}`);
   startTheftMonitor();
   startEventIndexer();
+tradeEvents.on("order:expired", handleOrderExpired);
 startOfferExpiryJob();
   startRecommendationWorker();
 });

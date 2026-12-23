@@ -17,6 +17,7 @@ import { logger } from "../lib/logger.js";
 import { activeMeters, paymentVolume } from "../lib/metrics.js";
 import { z } from "zod";
 import { SmsPaymentWebhookSchema } from "../lib/validation.js";
+import { touchMeterActivity } from "../lib/meterHealth.js";
 
 export const webhookRouter = Router();
 
@@ -99,6 +100,7 @@ webhookRouter.post(
       StellarSdk.nativeToScVal(stroops, { type: "i128" }),
       StellarSdk.nativeToScVal({ [plan]: null }),
     ]);
+    touchMeterActivity(meter_id); // #1290
     paymentVolume.inc(amount_xlm);
     return res.status(200).json({ hash });
   }),

@@ -7,6 +7,11 @@
  * are tracked against a no-battery baseline.
  */
 
+import path from "node:path";
+import { mkdirSync } from "node:fs";
+import Database from "better-sqlite3";
+import { registerDatabase } from "./databaseLifecycle.js";
+
 export type Action = "charge" | "discharge" | "idle";
 export const ACTIONS: Action[] = ["charge", "discharge", "idle"];
 
@@ -132,7 +137,22 @@ export class StorageAgent {
     let battery = { ...initial };
     const schedule: StepResult[] = [];
     for (const input of day) {
-      const { battery: next, result } = step(battery, input, this.greedy(stateKey(input, battery, prices)));
+      const key = stateKey(input, battery, prices);
+      const qValues = [...this.values(key)];
+      const forced = consumeOverride();
+      const action = forced ?? this.greedy(key);
+      const { battery: next, result } = step(battery, input, action);
+      recordDecision({
+        hour: input.hour,
+        state: key,
+        action,
+        qValues,
+        socKwh: result.socKwh,
+        pricePerKwh: input.pricePerKwh,
+        cost: result.cost,
+        baselineCost: result.baselineCost,
+        overridden: forced !== null,
+      });
       schedule.push(result);
       battery = next;
     }
@@ -165,4 +185,172 @@ export function seededRandom(seed: number): () => number {
 
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
+}
+
+/* ------------------------------------------------------------------ *
+ * Decision persistence (#1399)
+ * ------------------------------------------------------------------ */
+
+const DECISIONS_DB_PATH =
+  process.env.STORAGE_DECISIONS_DB_PATH ?? path.resolve(process.cwd(), "data", "storage-decisions.sqlite");
+
+export interface StorageDecision {
+  id: number;
+  hour: number;
+  state: string;
+  action: Action;
+  qValues: number[];
+  socKwh: number;
+  pricePerKwh: number;
+  cost: number;
+  baselineCost: number;
+  overridden: boolean;
+  created_at: string;
+}
+
+export interface StateActionValue {
+  state: string;
+  action: Action;
+  qValue: number;
+}
+
+export interface ActionOverride {
+  action: Action;
+  remainingSteps: number;
+  expiresAt: string;
+}
+
+let decisionsDb: Database.Database | null = null;
+
+function getDecisionsDb(): Database.Database {
+  if (decisionsDb) return decisionsDb;
+  if (DECISIONS_DB_PATH !== ":memory:") mkdirSync(path.dirname(DECISIONS_DB_PATH), { recursive: true });
+  decisionsDb = new Database(DECISIONS_DB_PATH);
+  decisionsDb.pragma("journal_mode = WAL");
+  decisionsDb.exec(`
+    CREATE TABLE IF NOT EXISTS storage_decisions (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      hour          INTEGER NOT NULL,
+      state         TEXT NOT NULL,
+      action        TEXT NOT NULL,
+      q_values      TEXT NOT NULL,
+      soc_kwh       REAL NOT NULL,
+      price_per_kwh REAL NOT NULL,
+      cost          REAL NOT NULL,
+      baseline_cost REAL NOT NULL,
+      overridden    INTEGER NOT NULL DEFAULT 0,
+      created_at    TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_storage_decisions_created ON storage_decisions(created_at DESC);
+  `);
+  return decisionsDb;
+}
+
+registerDatabase("storage-decisions", () => {
+  decisionsDb?.close();
+  decisionsDb = null;
+});
+
+export function recordDecision(d: Omit<StorageDecision, "id" | "created_at">): StorageDecision {
+  const createdAt = new Date().toISOString();
+  const info = getDecisionsDb()
+    .prepare(
+      `INSERT INTO storage_decisions
+        (hour, state, action, q_values, soc_kwh, price_per_kwh, cost, baseline_cost, overridden, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      d.hour,
+      d.state,
+      d.action,
+      JSON.stringify(d.qValues),
+      d.socKwh,
+      d.pricePerKwh,
+      d.cost,
+      d.baselineCost,
+      d.overridden ? 1 : 0,
+      createdAt,
+    );
+  return { ...d, id: Number(info.lastInsertRowid), created_at: createdAt };
+}
+
+export function listDecisions(limit = 50): StorageDecision[] {
+  const rows = getDecisionsDb()
+    .prepare(`SELECT * FROM storage_decisions ORDER BY id DESC LIMIT ?`)
+    .all(limit) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: Number(r.id),
+    hour: Number(r.hour),
+    state: String(r.state),
+    action: String(r.action) as Action,
+    qValues: JSON.parse(String(r.q_values)) as number[],
+    socKwh: Number(r.soc_kwh),
+    pricePerKwh: Number(r.price_per_kwh),
+    cost: Number(r.cost),
+    baselineCost: Number(r.baseline_cost),
+    overridden: Boolean(r.overridden),
+    created_at: String(r.created_at),
+  }));
+}
+
+/** Top-N state-action pairs by Q-value across the persisted decision history. */
+export function topStateActionPairs(limit = 5): StateActionValue[] {
+  const rows = getDecisionsDb()
+    .prepare(`SELECT state, q_values FROM storage_decisions ORDER BY id DESC LIMIT 5000`)
+    .all() as Array<{ state: string; q_values: string }>;
+  const best = new Map<string, StateActionValue>();
+  for (const row of rows) {
+    const values = JSON.parse(row.q_values) as number[];
+    values.forEach((qValue, i) => {
+      const action = ACTIONS[i];
+      if (!action) return;
+      const key = `${row.state}|${action}`;
+      const prev = best.get(key);
+      if (!prev || qValue > prev.qValue) best.set(key, { state: row.state, action, qValue });
+    });
+  }
+  return [...best.values()].sort((a, b) => b.qValue - a.qValue).slice(0, limit);
+}
+
+/* ------------------------------------------------------------------ *
+ * Temporary action overrides (#1399)
+ * ------------------------------------------------------------------ */
+
+export const MIN_OVERRIDE_STEPS = 1;
+export const MAX_OVERRIDE_STEPS = 10;
+
+let activeOverride: ActionOverride | null = null;
+
+export function setOverride(action: Action, steps: number): ActionOverride {
+  if (!ACTIONS.includes(action)) throw new Error(`invalid action: ${action}`);
+  if (!Number.isInteger(steps) || steps < MIN_OVERRIDE_STEPS || steps > MAX_OVERRIDE_STEPS) {
+    throw new Error(`steps must be an integer between ${MIN_OVERRIDE_STEPS} and ${MAX_OVERRIDE_STEPS}`);
+  }
+  activeOverride = {
+    action,
+    remainingSteps: steps,
+    expiresAt: new Date(Date.now() + steps * 60 * 60 * 1000).toISOString(),
+  };
+  return activeOverride;
+}
+
+export function getOverride(): ActionOverride | null {
+  if (!activeOverride) return null;
+  if (activeOverride.remainingSteps <= 0 || Date.parse(activeOverride.expiresAt) <= Date.now()) {
+    activeOverride = null;
+  }
+  return activeOverride;
+}
+
+export function clearOverride(): void {
+  activeOverride = null;
+}
+
+/** Consume one step of the active override, returning the forced action if any. */
+export function consumeOverride(): Action | null {
+  const current = getOverride();
+  if (!current) return null;
+  current.remainingSteps -= 1;
+  if (current.remainingSteps <= 0) activeOverride = null;
+  return current.action;
 }

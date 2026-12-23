@@ -865,7 +865,7 @@ function MeterCard({
       {/* Stats */}
       <div className="grid grid-cols-1 min-[480px]:grid-cols-2 sm:grid-cols-4 gap-3">
         {[
-          { label: "Balance", value: `${stroopsToXlm(meter.balance)} XLM` },
+          { label: "Balance", value: `${stroopsToXlm(meter.balance)} XLM`, tour: "check-balance" },
           { label: "Units Used", value: `${Number(meter.units_used) / 1000} kWh` },
           {
             label: "Last Payment",

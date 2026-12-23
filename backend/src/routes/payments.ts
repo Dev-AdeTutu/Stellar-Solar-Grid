@@ -14,6 +14,7 @@ import { emailTrade } from "../lib/billing.js";
 import { sendSurveyEmail } from "../lib/surveys.js";
 import { getMeterBillingEmail } from "../lib/meters.js";
 import { recordMeterEventSafely } from "../lib/meterEvents.js";
+import { touchMeterActivity } from "../lib/meterHealth.js";
 
 const PUBLIC_APP_URL = process.env.PUBLIC_APP_URL ?? "http://localhost:5173";
 
@@ -132,6 +133,9 @@ paymentsRouter.post(
       StellarSdk.nativeToScVal(BigInt(Date.now()), { type: "u64" }),
     ]);
     recordMeterEventSafely({ meterId, eventType: "payment", dedupeKey: `payment:${hash}`, payload: { transactionHash: hash, amount: String(amount), payer } });
+    // #1290: a payment reactivates the meter's relay, so refresh its heartbeat
+    // timestamp and keep the health monitor from flagging it as stale.
+    touchMeterActivity(meterId);
     saveReceipt({
       paymentId: hash,
       amount,
