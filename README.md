@@ -134,6 +134,7 @@ docker compose --profile observability up --build
 
 - **Prometheus** scrapes the backend metrics endpoint (`GET /metrics`) every 15 seconds via `infra/prometheus.yml`, and is accessible at `http://localhost:9090`.
 - **Grafana** is preconfigured with the Prometheus datasource and is accessible at `http://localhost:3000` (default credentials: `admin` / `admin`). It features dashboard panels for MQTT messages/min, contract calls by method/status, and error rates.
+- **Alertmanager** is accessible at `http://localhost:9093` and routes SLO alerts defined in `infra/prometheus_rules.yml` (API availability, p95 latency, MQTT broker down, circuit breaker open). Set `ALERTMANAGER_EMAIL` (and `ALERTMANAGER_SMTP_PASSWORD`) to receive email alerts; set `ALERTMANAGER_SLACK_WEBHOOK` to additionally route critical alerts to Slack.
 
 #### Per-meter energy consumption metrics
 

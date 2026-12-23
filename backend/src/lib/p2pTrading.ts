@@ -70,6 +70,13 @@ function nextId(prefix: string): string {
   return `${prefix}-${Date.now()}-${idSeq++}`;
 }
 
+/** Seller contact for expiry email, kept off the offer so public reads never expose it. */
+const offerSellerEmails = new Map<string, string>();
+
+export function getOfferSellerEmail(offerId: string): string | null {
+  return offerSellerEmails.get(offerId) ?? null;
+}
+
 export function createOffer(params: {
   userId: string;
   direction: TradeDirection;
@@ -80,6 +87,7 @@ export function createOffer(params: {
   meterId?: string;
   location?: string;
   islandId?: string;
+  sellerEmail?: string;
 }): TradeOffer {
   const id = nextId("OFFER");
   const now = new Date();
@@ -99,6 +107,7 @@ export function createOffer(params: {
     islandId: params.islandId ?? null,
   };
   offers.set(id, offer);
+  if (params.sellerEmail) offerSellerEmails.set(id, params.sellerEmail);
   return offer;
 }
 

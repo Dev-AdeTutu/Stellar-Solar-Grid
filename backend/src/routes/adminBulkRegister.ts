@@ -17,6 +17,7 @@ import { z } from "zod";
 import { requireAdminKey } from "../middleware/adminAuth.js";
 import { asyncHandler } from "../lib/asyncHandler.js";
 import { resolveMeterLocation, saveMeterLocation, LocationError } from "../lib/meterGeo.js";
+import { setGeofence, geofenceRadiusMeters } from "../lib/geofencing.js";
 import { logger } from "../lib/logger.js";
 import { stellarService as stellar } from "../lib/stellar.js";
 
@@ -146,7 +147,15 @@ adminBulkRegisterRouter.post(
           StellarSdk.nativeToScVal(data.meter_id, { type: "symbol" }),
           StellarSdk.nativeToScVal(data.owner_address, { type: "address" }),
         ]);
-        if (location) saveMeterLocation(data.meter_id, location);
+        if (location) {
+          saveMeterLocation(data.meter_id, location);
+          setGeofence({
+            meterId: data.meter_id,
+            latitude: location.lat,
+            longitude: location.lng,
+            radiusMeters: geofenceRadiusMeters(),
+          });
+        }
         results.push({ row, meter_id: data.meter_id, ok: true, hash });
       } catch (err) {
         const message = err instanceof LocationError ? err.message : err instanceof Error ? err.message : "Registration failed";

@@ -70,8 +70,24 @@ services:
       - observability
     volumes:
       - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./infra/prometheus_rules.yml:/etc/prometheus/prometheus_rules.yml
     ports:
       - "9090:9090"
+    networks:
+      - app-network
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    profiles:
+      - observability
+    volumes:
+      - ./infra/alertmanager.yml:/etc/alertmanager/alertmanager.yml
+    environment:
+      - ALERTMANAGER_EMAIL=${ALERTMANAGER_EMAIL}
+      - ALERTMANAGER_SMTP_PASSWORD=${ALERTMANAGER_SMTP_PASSWORD}
+      - ALERTMANAGER_SLACK_WEBHOOK=${ALERTMANAGER_SLACK_WEBHOOK}
+    ports:
+      - "9093:9093"
     networks:
       - app-network
 

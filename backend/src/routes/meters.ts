@@ -2,6 +2,7 @@ import { Router } from "express";
 import { publishFleetEvent } from "../lib/fleetEvents.js";
 import { touchMeterActivity } from "../lib/meterHealth.js";
 import { resolveMeterLocation, saveMeterLocation, LocationError } from "../lib/meterGeo.js";
+import { setGeofence, getGeofenceStatus, geofenceRadiusMeters } from "../lib/geofencing.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { StellarService, server } from "../lib/stellar.js";
@@ -42,6 +43,7 @@ import { getEdgeStatus } from "../lib/edgeComputing.js";
 import { getTamperHistory } from "../lib/tamperDetection.js";
 import { decodeMeterEventCursor, getMeterEvents, recordMeterEventSafely } from "../lib/meterEvents.js";
 import { filterMeters, paginateMeters, parseMeterPagination, buildMeterListPage } from "../lib/meterList.js";
+import { streamUsageCsv, streamUsageXlsx } from "../lib/usageExport.js";
 import { batchDeactivateMeters, MAX_BATCH_SIZE } from "../lib/batchDeactivate.js";
 import {
   calculateCoOwnerBalance,
@@ -1283,6 +1285,26 @@ export function createMeterRouter(stellar: StellarService) {
     }
   });
 
+  /** GET /api/meters/:id/usage/export?format=csv|xlsx&from=&to= — streamed usage export */
+  meterRouter.get(
+    "/:id/usage/export",
+    asyncHandler(async (req, res) => {
+      const format = String(req.query.format ?? "csv").toLowerCase();
+      if (format !== "csv" && format !== "xlsx") {
+        return res.status(400).json({ error: "format must be 'csv' or 'xlsx'", code: "VALIDATION_ERROR" });
+      }
+      const from = typeof req.query.from === "string" && req.query.from ? req.query.from : undefined;
+      const to = typeof req.query.to === "string" && req.query.to ? req.query.to : undefined;
+      const meterId = req.params.id;
+
+      if (format === "xlsx") {
+        await streamUsageXlsx(meterId, res, from, to);
+        return;
+      }
+      streamUsageCsv(meterId, res, from, to);
+    }),
+  );
+
   /** GET /api/meters/:id/events — structured cursor timeline, with legacy page/days compatibility */
   meterRouter.get("/:id/events", asyncHandler(async (req, res) => {
     const meterId = req.params.id;
@@ -1419,6 +1441,13 @@ export function createMeterRouter(stellar: StellarService) {
       publishFleetEvent("meter_registered", meter_id, `Meter ${meter_id} registered to ${owner}`);
       if (location) {
         saveMeterLocation(meter_id, location);
+        // #1374: remember the registered coordinates as the meter's geofence.
+        setGeofence({
+          meterId: meter_id,
+          latitude: location.lat,
+          longitude: location.lng,
+          radiusMeters: geofenceRadiusMeters(),
+        });
         return res.json({ hash, location: { country: location.country, region: location.region } });
       }
       res.json({ hash });
@@ -2047,6 +2076,7 @@ export function createMeterRouter(stellar: StellarService) {
         StellarSdk.nativeToScVal(BigInt(Math.round(amount * 1e7)), { type: "i128" }),
         StellarSdk.nativeToScVal(planValue, { type: "symbol" }),
       ]);
+      touchMeterActivity(meterId); // #1290
       return res.json({ hash, meter_id: meterId, renewed: true });
     }),
   );

@@ -352,19 +352,31 @@ async function attemptRecovery(check: HealthCheck): Promise<RecoveryAction> {
 async function attemptBridgeRestart(): Promise<RecoveryAction> {
   const timestamp = Date.now();
   try {
-    publishBridgeRestart("heartbeat_missing", timestamp);
-    await restartIoTBridge();
-    const success = isIoTBridgeStarted();
-    if (success) {
-      logger.info("bridge:restarted", { event: "bridge:restarted", processId: process.pid, timestamp });
-      recordAuditEvent({
-        action: "bridge:restarted",
-        userId: "system",
-        resource: "iot/bridge",
-        metadata: { event: "bridge:restarted", processId: process.pid, timestamp },
-      });
+    // #1301: publish a restart command so any bridge operator/sidecar can act on it.
+    try {
+      const mqtt = getMqttClient();
+      const payload = JSON.stringify({ command: 'restart', reason: 'stale_heartbeat', timestamp });
+      mqtt.publish('solargrid/system/bridge/restart', payload, { qos: 1 });
+    } catch (err) {
+      logger.warn('Failed to publish bridge restart command', { error: err });
     }
-    return { type: "restart_service", target: "iot_bridge", timestamp, success };
+
+    await restartIoTBridge();
+    const started = isIoTBridgeStarted();
+
+    // #1301: emit bridge:restarted event and audit log entry on restart.
+    if (started) {
+      recordMeterEventSafely({
+        meterId: 'bridge',
+        eventType: 'self_healing_recovery',
+        dedupeKey: `bridge-restarted:${timestamp}`,
+        createdAt: new Date(timestamp).toISOString(),
+        payload: { event: 'bridge:restarted', target: 'iot_bridge', timestamp },
+      });
+      logger.info('IoT bridge restarted after stale heartbeat', { timestamp });
+    }
+
+    return { type: "restart_service", target: "iot_bridge", timestamp, success: started };
   } catch (error) {
     return { type: "restart_service", target: "iot_bridge", timestamp, success: false, error: error instanceof Error ? error.message : String(error) };
   }
