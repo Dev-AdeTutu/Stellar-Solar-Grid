@@ -26,6 +26,7 @@ import {
   setKV,
   getTypicalWeeklyUsageStroops,
 } from "../lib/usageEvents.js";
+import { scoreSubmittedMeters } from "../lib/anomalyDetection.js";
 import { getWebhookUrls, fireWebhook } from "../lib/webhookRegistry.js";
 import { processTamperEvent } from "../lib/tamperDetection.js";
 import { sendLowBalanceNotification } from "../lib/pushNotifications.js";
@@ -1109,6 +1110,9 @@ function startMqttBridge() {
         } catch (err) {
           logger.error("Failed to persist batch usage events to local DB", { err });
         }
+        // #1398: score the submitted hour per meter. Fire-and-forget, so scoring never delays submission.
+        void scoreSubmittedMeters(chunk.map((b) => b.meterId)).catch((err) =>
+          logger.warn("Anomaly scoring batch failed", { err: String(err) }));
         for (const reading of chunk) {
           contractQuery("get_meter_balance", [StellarSdk.nativeToScVal(reading.meterId, { type: "symbol" })])
             .then((value) => publishMeterBalanceUpdated({
