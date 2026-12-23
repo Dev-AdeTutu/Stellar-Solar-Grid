@@ -105,7 +105,7 @@ p2pTradingRouter.get(
 p2pTradingRouter.post(
   "/offers",
   asyncHandler(async (req: Request, res: Response) => {
-    const { userId, direction, energyKwh, pricePerKwh, minKwh, ttlMs, meterId, location } =
+    const { userId, direction, energyKwh, pricePerKwh, minKwh, ttlMs, meterId, location, sellerEmail } =
       req.body as {
         userId?: string;
         direction?: string;
@@ -115,7 +115,11 @@ p2pTradingRouter.post(
         ttlMs?: number;
         meterId?: string;
         location?: string;
+        sellerEmail?: string;
       };
+    if (sellerEmail !== undefined && (typeof sellerEmail !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sellerEmail))) {
+      return res.status(400).json({ error: "sellerEmail must be a valid email address" });
+    }
 
     if (!userId) return res.status(400).json({ error: "userId is required" });
     if (direction !== "sell" && direction !== "buy") {
@@ -130,7 +134,7 @@ p2pTradingRouter.post(
       return res.status(400).json({ error: "pricePerKwh must be a positive number" });
     }
 
-    const offer = createOffer({ userId, direction, energyKwh: kwh, pricePerKwh: price, minKwh, ttlMs, meterId, location });
+    const offer = createOffer({ userId, direction, energyKwh: kwh, pricePerKwh: price, minKwh, ttlMs, meterId, location, sellerEmail });
     res.status(201).json(offer);
   }),
 );

@@ -140,7 +140,8 @@ import { exportRouter } from "./routes/export.js";
 import { pricingRouter } from "./routes/pricing.js";
 import { carbonCreditsRouter } from "./routes/carbonCredits.js";
 import { p2pTradingRouter } from "./routes/p2pTrading.js";
-import { startOfferExpiryJob } from "./lib/offerExpiryJob.js";
+import { startOfferExpiryJob, handleOrderExpired } from "./lib/offerExpiryJob.js";
+import { tradeEvents } from "./lib/p2pTrading.js";
 import { adminDashboardRouter } from "./routes/adminDashboard.js";
 import { adminAlertsRouter } from "./routes/adminAlerts.js";
 import { adminMqttDlqRouter } from "./routes/adminMqttDlq.js";
@@ -579,6 +580,7 @@ httpServer.listen(PORT, () => {
   console.log(`Backend listening on port ${PORT}`);
   startTheftMonitor();
   startEventIndexer();
+tradeEvents.on("order:expired", handleOrderExpired);
 startOfferExpiryJob();
   startRecommendationWorker();
 });
