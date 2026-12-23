@@ -23,6 +23,7 @@ import {
 import { getUsageTotals, STROOPS_PER_XLM } from "./billing.js";
 import { adminInvoke } from "./stellar.js";
 import { saveReceipt } from "./receipts.js";
+import { touchMeterActivity } from "./meterHealth.js";
 import {
   createPaymentConfirmation,
   verifyVoicePaymentPin,
@@ -422,6 +423,7 @@ export async function handleAlexaCustom(body: AlexaCustomRequest): Promise<unkno
         txHash: result.txHash,
         channel: "alexa",
       });
+      touchMeterActivity(meterId); // #1290
       logActivity(link.owner_address, "alexa", "confirm_payment", meterId, "ok");
       return speak(respond(locale, "paymentSuccess", { amount: xlm(amount), meter: meterName(meter) }));
     }

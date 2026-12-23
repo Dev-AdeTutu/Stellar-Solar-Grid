@@ -209,6 +209,7 @@ export function WalletConnectButton({ compact = false }: WalletConnectButtonProp
       <div className="flex items-center gap-1.5">
         <button
           type="button"
+          data-tour="connect-wallet"
           onClick={handleConnectClick}
           disabled={isConnecting}
           onMouseEnter={() => isNotInstalled && setTooltipVisible(true)}

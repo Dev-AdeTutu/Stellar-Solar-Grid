@@ -1,0 +1,127 @@
+{
+  "test": {
+    "threshold_chosen_on_validation": 0.65,
+    "result": {
+      "threshold": 0.65,
+      "tp": 1494,
+      "fp": 23,
+      "fn": 480,
+      "tn": 26803,
+      "precision": 0.9848,
+      "recall": 0.7568
+    },
+    "faulty_hours": 1974,
+    "test_hours": 28800
+  },
+  "spec_default_threshold_0_7": {
+    "threshold": 0.7,
+    "tp": 1252,
+    "fp": 0,
+    "fn": 722,
+    "tn": 26826,
+    "precision": 1.0,
+    "recall": 0.6342
+  },
+  "validation": {
+    "seed": 11,
+    "at_chosen": {
+      "threshold": 0.65,
+      "tp": 1552,
+      "fp": 23,
+      "fn": 517,
+      "tn": 26708,
+      "precision": 0.9854,
+      "recall": 0.7501
+    },
+    "curve": [
+      {
+        "threshold": 0.5,
+        "tp": 2068,
+        "fp": 16704,
+        "fn": 1,
+        "tn": 10027,
+        "precision": 0.1102,
+        "recall": 0.9995
+      },
+      {
+        "threshold": 0.55,
+        "tp": 2016,
+        "fp": 4870,
+        "fn": 53,
+        "tn": 21861,
+        "precision": 0.2928,
+        "recall": 0.9744
+      },
+      {
+        "threshold": 0.6,
+        "tp": 1822,
+        "fp": 762,
+        "fn": 247,
+        "tn": 25969,
+        "precision": 0.7051,
+        "recall": 0.8806
+      },
+      {
+        "threshold": 0.65,
+        "tp": 1552,
+        "fp": 23,
+        "fn": 517,
+        "tn": 26708,
+        "precision": 0.9854,
+        "recall": 0.7501
+      },
+      {
+        "threshold": 0.7,
+        "tp": 1240,
+        "fp": 0,
+        "fn": 829,
+        "tn": 26731,
+        "precision": 1.0,
+        "recall": 0.5993
+      },
+      {
+        "threshold": 0.75,
+        "tp": 1176,
+        "fp": 0,
+        "fn": 893,
+        "tn": 26731,
+        "precision": 1.0,
+        "recall": 0.5684
+      },
+      {
+        "threshold": 0.8,
+        "tp": 1116,
+        "fp": 0,
+        "fn": 953,
+        "tn": 26731,
+        "precision": 1.0,
+        "recall": 0.5394
+      },
+      {
+        "threshold": 0.85,
+        "tp": 1041,
+        "fp": 0,
+        "fn": 1028,
+        "tn": 26731,
+        "precision": 1.0,
+        "recall": 0.5031
+      },
+      {
+        "threshold": 0.9,
+        "tp": 958,
+        "fp": 0,
+        "fn": 1111,
+        "tn": 26731,
+        "precision": 1.0,
+        "recall": 0.463
+      }
+    ]
+  },
+  "meets_target_at_chosen": true,
+  "targets": {
+    "precision": 0.8,
+    "recall": 0.7
+  },
+  "test_seed": 7,
+  "data": "synthetic, seeded; see module docstring"
+}

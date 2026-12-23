@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import type { UsageDataPoint } from "./UsageChart";
+import { ChartPanelSkeleton } from "./Skeleton";
 
 export interface ForecastDay {
   date: string;
@@ -251,12 +252,7 @@ export default function UsageForecast({
   }, [forecast]);
 
   if (loading || isFetching) {
-    return (
-      <div className="rounded-xl border border-white/10 bg-solar-dark/60 p-4 animate-pulse space-y-2">
-        <div className="h-3 w-28 bg-white/10 rounded" />
-        <div className="h-5 w-48 bg-white/10 rounded" />
-      </div>
-    );
+    return <ChartPanelSkeleton />;
   }
 
   const willRunOut = Boolean(forecast?.willRunOutOfCredit);
