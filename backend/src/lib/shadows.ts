@@ -7,6 +7,11 @@
  * delta to push. Conflicts are resolved per key using versioned timestamps.
  */
 
+import { z } from "zod";
+import * as StellarSdk from "@stellar/stellar-sdk";
+import { contractQuery } from "./stellar.js";
+import { auditLog } from "./audit.js";
+import { getMqttClient } from "../iot/mqttClient.js";
 import { recordMeterEventSafely } from "./meterEvents.js";
 import { logger } from "./logger.js";
 
@@ -72,6 +77,8 @@ export interface Shadow {
   version: number;
   online: boolean;
   lastSeenAt: string | null;
+  /** Integrity checksum recomputed on every mutation and verified on every read. */
+  checksum: string;
 }
 
 export interface ShadowHistoryEntry {
@@ -82,10 +89,44 @@ export interface ShadowHistoryEntry {
   note?: string;
 }
 
+/** Zod schema validating the in-memory shadow shape (#1303). */
+export const ShadowSchema = z.object({
+  meterId: z.string(),
+  desired: z.record(z.string(), z.unknown()),
+  reported: z.record(z.string(), z.unknown()),
+  desiredMeta: z.record(z.string(), z.object({ updatedAt: z.number() })),
+  reportedMeta: z.record(z.string(), z.object({ updatedAt: z.number() })),
+  version: z.number().int().nonnegative(),
+  online: z.boolean(),
+  lastSeenAt: z.string().nullable(),
+  checksum: z.string(),
+});
+
 const shadows = new Map<string, Shadow>();
 const history = new Map<string, ShadowHistoryEntry[]>();
 const MAX_HISTORY = 500;
 const FLOAT_EPSILON = 1e-9;
+
+/** Meters currently undergoing async corruption recovery (avoids duplicate work). */
+const recovering = new Set<string>();
+
+function shadowChecksum(s: Shadow): string {
+  const payload = JSON.stringify({ desired: s.desired, reported: s.reported, version: s.version });
+  let hash = 0;
+  for (let i = 0; i < payload.length; i++) {
+    hash = ((hash << 5) - hash + payload.charCodeAt(i)) | 0;
+  }
+  return String(hash);
+}
+
+function applyChecksum(s: Shadow): void {
+  s.checksum = shadowChecksum({ ...s, checksum: "" });
+}
+
+/** Validate a shadow in sync. Returns true when shape + checksum are intact. */
+function shadowIsIntact(s: Shadow): boolean {
+  return ShadowSchema.safeParse(s).success && s.checksum === shadowChecksum({ ...s, checksum: "" });
+}
 
 function valuesEqual(left: unknown, right: unknown): boolean {
   if (typeof left === "number" && typeof right === "number") {
@@ -107,8 +148,21 @@ function valuesEqual(left: unknown, right: unknown): boolean {
 export function getShadow(meterId: string): Shadow {
   let s = shadows.get(meterId);
   if (!s) {
-    s = { meterId, desired: {}, reported: {}, desiredMeta: {}, reportedMeta: {}, version: 0, online: false, lastSeenAt: null };
+    s = { meterId, desired: {}, reported: {}, desiredMeta: {}, reportedMeta: {}, version: 0, online: false, lastSeenAt: null, checksum: "" };
+    applyChecksum(s);
     shadows.set(meterId, s);
+    return s;
+  }
+  // #1303: validate on every read; on corruption, snapshot before/after,
+  // reinitialise from on-chain state, publish the recovery result, and return
+  // a clean shadow synchronously while async recovery completes in background.
+  if (!shadowIsIntact(s) && !recovering.has(meterId)) {
+    recovering.add(meterId);
+    void recoverShadow(meterId, s);
+    const clean = { meterId, desired: {}, reported: {}, desiredMeta: {}, reportedMeta: {}, version: 0, online: false, lastSeenAt: null, checksum: "" };
+    applyChecksum(clean);
+    shadows.set(meterId, clean);
+    return clean;
   }
   return s;
 }
@@ -148,6 +202,7 @@ export function updateDesired(meterId: string, patch: ShadowState, now = Date.no
   const s = getShadow(meterId);
   apply(s.desired, s.desiredMeta, patch, now);
   log(meterId, { at: new Date(now).toISOString(), source: "desired", changes: patch });
+  applyChecksum(s);
   return { shadow: s, delta: delta(meterId), pending: !s.online };
 }
 
@@ -167,6 +222,7 @@ export function updateReported(meterId: string, patch: ShadowState, strategy: Co
   s.lastSeenAt = new Date(now).toISOString();
   log(meterId, { at: s.lastSeenAt, source: "reported", changes: patch });
   const conflicts = resolveConflicts(meterId, Object.keys(patch), strategy, now);
+  applyChecksum(s);
   return { shadow: s, delta: delta(meterId), conflicts, strategy };
 }
 
@@ -224,6 +280,7 @@ function resolveConflicts(meterId: string, keys: string[], strategy: ConflictStr
       payload: { strategy, version: getShadow(meterId).version, discarded, resolved: Object.fromEntries(resolved.map((r) => [r.key, { winner: r.winner, value: r.value }])) },
     });
   }
+  applyChecksum(s);
   return resolved;
 }
 
@@ -235,11 +292,14 @@ export function syncOnConnect(meterId: string, now = Date.now()) {
   const d = delta(meterId);
   log(meterId, { at: s.lastSeenAt, source: "sync", changes: d, note: `${Object.keys(d).length} pending key(s) pushed` });
   recordMeterEventSafely({ meterId, eventType: "shadow_flush", dedupeKey: `shadow-flush:${meterId}:${s.version}`, createdAt: s.lastSeenAt, payload: { version: s.version, flushedKeys: Object.keys(d) } });
+  applyChecksum(s);
   return { meterId, delta: d, version: s.version };
 }
 
 export function markOffline(meterId: string): void {
-  getShadow(meterId).online = false;
+  const s = getShadow(meterId);
+  s.online = false;
+  applyChecksum(s);
 }
 
 /** Meter IDs that currently have a shadow (used by the twin divergence monitor, #1309). */
@@ -249,6 +309,103 @@ export function listShadowMeterIds(): string[] {
 
 export function getHistory(meterId: string, limit = 100): ShadowHistoryEntry[] {
   return (history.get(meterId) ?? []).slice(-limit).reverse();
+}
+
+/** #1303: recover a corrupted shadow by flushing and reinitialising from on-chain state. */
+async function recoverShadow(meterId: string, corrupt: Shadow): Promise<void> {
+  try {
+    const before = { desired: corrupt.desired, reported: corrupt.reported, version: corrupt.version };
+    const now = new Date().toISOString();
+    auditLog({
+      timestamp: now,
+      method: "SYSTEM",
+      path: `shadows/${meterId}`,
+      params: { action: "shadow_recovery_before", meterId, before },
+      ip: "-",
+      keyHint: "",
+    });
+
+    // Flush the corrupted shadow.
+    const flushed: Shadow = {
+      meterId,
+      desired: {},
+      reported: {},
+      desiredMeta: {},
+      reportedMeta: {},
+      version: 0,
+      online: false,
+      lastSeenAt: null,
+      checksum: "",
+    };
+    applyChecksum(flushed);
+    shadows.set(meterId, flushed);
+
+    // Reinitialise from on-chain state (get_usage + check_access).
+    let desired: ShadowState = {};
+    let reported: ShadowState = {};
+    const meterArg = StellarSdk.nativeToScVal(meterId, { type: "symbol" });
+    try {
+      const [usage, access] = await Promise.all([
+        contractQuery("get_usage", [meterArg]),
+        contractQuery("check_access", [meterArg]),
+      ]);
+      reported = { usage, access, recoveredAt: Date.now() };
+      desired = { access };
+    } catch (err) {
+      logger.warn("Shadow on-chain reinit failed; leaving empty shadow", { meterId, error: err });
+    }
+
+    const recovered: Shadow = {
+      ...flushed,
+      desired,
+      reported,
+      version: 1,
+      online: false,
+      lastSeenAt: null,
+      checksum: "",
+    };
+    applyChecksum(recovered);
+    shadows.set(meterId, recovered);
+
+    const after = { desired: recovered.desired, reported: recovered.reported, version: recovered.version };
+    const now = new Date().toISOString();
+    auditLog({
+      timestamp: now,
+      method: "SYSTEM",
+      path: `shadows/${meterId}`,
+      params: { action: "shadow_recovery_after", meterId, before, after },
+      ip: "-",
+      keyHint: "",
+    });
+
+    // Publish recovery result to the meter's recovery topic.
+    try {
+      const mqtt = getMqttClient();
+      const payload = JSON.stringify({
+        meterId,
+        recovered: true,
+        version: recovered.version,
+        desired,
+        reported,
+        timestamp: Date.now(),
+      });
+      mqtt.publish(`solargrid/meters/${meterId}/recovery/result`, payload, { qos: 1 });
+    } catch (err) {
+      logger.warn("Failed to publish shadow recovery result", { meterId, error: err });
+    }
+
+    recordMeterEventSafely({
+      meterId,
+      eventType: "shadow_flush",
+      dedupeKey: `shadow-recovery:${meterId}:${recovered.version}`,
+      createdAt: new Date().toISOString(),
+      payload: { version: recovered.version, reason: "corruption_recovery", before, after },
+    });
+  } catch (err) {
+    logger.error("Shadow recovery failed", { meterId, error: err });
+  } finally {
+    recovering.delete(meterId);
+  }
 }
 
 export function _resetShadows(): void {

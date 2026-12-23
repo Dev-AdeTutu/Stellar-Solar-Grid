@@ -1,4 +1,5 @@
 import mqtt, { MqttClient } from 'mqtt';
+import { randomUUID } from 'node:crypto';
 import { logger } from '../lib/logger.js';
 import { checkMeterMessage, meterIdFromInboundTopic, rateLimitPerMeter } from '../lib/mqttRateLimit.js';
 
@@ -8,12 +9,91 @@ let client: MqttClient | null = null;
 
 const BRIDGE_STATUS_TOPIC = 'solargrid/bridge/status';
 
-// Exponential backoff configuration for reconnection
+// Issue #1302: broker healthcheck probe (PING/PONG on solargrid/system/healthcheck)
+const HEALTHCHECK_TOPIC = 'solargrid/system/healthcheck';
+const HEALTHCHECK_RESPONSE_TOPIC = 'solargrid/system/healthcheck/response';
+const HEALTHCHECK_INTERVAL_MS = Number(process.env.MQTT_HEALTHCHECK_INTERVAL_MS ?? 30_000);
+const PROBE_TIMEOUT_MS = Number(process.env.MQTT_PROBE_TIMEOUT_MS ?? 10_000);
+const MQTT_BUFFER_MAX = Number.isFinite(Number(process.env.MQTT_BUFFER_MAX ?? 100)) ? Math.max(1, Math.floor(Number(process.env.MQTT_BUFFER_MAX ?? 100))) : 100;
+
+// Exponential backoff configuration for reconnection (1s initial, capped at 60s #1302)
 const INITIAL_RECONNECT_DELAY = 1000; // 1 second
-const MAX_RECONNECT_DELAY = 32000; // 32 seconds
+const MAX_RECONNECT_DELAY = 60000; // 60 seconds
 const BACKOFF_MULTIPLIER = 2;
 
 let reconnectAttempts = 0;
+
+// Broker health + publish buffer for reconnect (#1302)
+let brokerHealthy = true;
+let pendingPingId: string | null = null;
+let lastPingAt: number | null = null;
+let probeTimer: NodeJS.Timeout | null = null;
+
+type QueuedPublish = {
+  topic: string;
+  payload: string;
+  qos: 0 | 1 | 2;
+  retain?: boolean;
+  cb: ((err: Error | null) => void) | null;
+};
+const publishBuffer: QueuedPublish[] = [];
+
+function startHealthcheckProbe(): void {
+  if (probeTimer) return;
+  probeTimer = setInterval(() => {
+    if (!connected) return;
+    const id = randomUUID();
+    pendingPingId = id;
+    lastPingAt = Date.now();
+    const payload = JSON.stringify({ type: 'ping', id, timestamp: lastPingAt });
+    publishBuffered(HEALTHCHECK_TOPIC, payload, { qos: 1 });
+    setTimeout(() => {
+      if (pendingPingId === id) {
+        brokerHealthy = false;
+        logger.warn('MQTT healthcheck probe timeout; broker unresponsive', { id });
+        // Force a reconnect so the close/backoff path picks it up.
+        void getMqttClient().reconnect();
+      }
+    }, PROBE_TIMEOUT_MS).unref?.();
+  }, HEALTHCHECK_INTERVAL_MS).unref?.();
+}
+
+function stopHealthcheckProbe(): void {
+  if (probeTimer) {
+    clearInterval(probeTimer);
+    probeTimer = null;
+  }
+  pendingPingId = null;
+  lastPingAt = null;
+}
+
+function publishBuffered(topic: string, payload: string, opts: { qos?: 0 | 1 | 2; retain?: boolean } = {}, cb: ((err: Error | null) => void) | null = null): void {
+  const mqttClient = getMqttClient();
+  if (connected) {
+    mqttClient.publish(topic, payload, opts, cb ? (err) => cb(err ?? null) : undefined);
+    return;
+  }
+  // Buffer while disconnected; drop the oldest when full.
+  if (publishBuffer.length >= MQTT_BUFFER_MAX) publishBuffer.shift();
+  publishBuffer.push({ topic, payload, qos: opts.qos ?? 0, retain: opts.retain, cb: cb ?? null });
+}
+
+function flushPublishBuffer(): void {
+  const mqttClient = getMqttClient();
+  const queued = [...publishBuffer];
+  publishBuffer.length = 0;
+  for (const item of queued) {
+    mqttClient.publish(item.topic, item.payload, { qos: item.qos, retain: item.retain }, item.cb ? (err) => item.cb!(err ?? null) : undefined);
+  }
+}
+
+/**
+ * Return true when the MQTT broker is currently healthy (connected and
+ * answering PING probes).
+ */
+export function isMqttBrokerHealthy(): boolean {
+  return connected && brokerHealthy;
+}
 
 // Issue #1069: edge computing runtime needs to know when connectivity
 // returns so it can flush buffered inference results to the cloud.
@@ -84,7 +164,7 @@ export function publishIslandStatus(status: {
     reason: status.reason,
     timestamp: status.timestamp ?? Date.now(),
   });
-  mqttClient.publish('solargrid/grid/island-status', payload, { qos: 1, retain: true }, (err) => {
+  publishBuffered('solargrid/grid/island-status', payload, { qos: 1, retain: true }, (err) => {
     if (err) {
       logger.error('Failed to publish island status', { err });
     } else {
@@ -154,8 +234,7 @@ export function onMqttReconnect(callback: () => void): () => void {
  */
 export function publishEdgeResults(meterId: string, results: unknown): void {
   const topic = `solargrid/meters/${meterId}/edge-results`;
-  const mqttClient = getMqttClient();
-  mqttClient.publish(topic, JSON.stringify(results), { qos: 1 }, (err) => {
+  publishBuffered(topic, JSON.stringify(results), { qos: 1 }, (err) => {
     if (err) {
       logger.error('Failed to publish edge results', { meterId, err });
     } else {
@@ -254,15 +333,21 @@ export function getMqttClient(): MqttClient {
     client.on('connect', () => {
       resetReconnectAttempts();
       connected = true;
+      brokerHealthy = true;
       // Issue #1171: log a single connected entry per connection event.
       logger.info('MQTT client connected to broker', { broker: BROKER });
+      // Issue #1302: subscribe to healthcheck PONG responses and start probing.
+      subscribeOnce(HEALTHCHECK_RESPONSE_TOPIC, 1);
+      startHealthcheckProbe();
+      // Issue #1302: replay any payloads buffered while disconnected.
+      flushPublishBuffer();
       // Issue #1041: subscribe to grid telemetry so island mode detection can
       // observe frequency/voltage and detect main grid disconnection.
       // Issue #1171: subscription is idempotent across reconnects.
       subscribeOnce(GRID_TELEMETRY_TOPIC, 1);
       // Issue #1042: notify threat detection of the new connection.
       emitThreatEvent({ kind: 'connect', timestamp: Date.now() });
-      client?.publish(
+      publishBuffered(
         BRIDGE_STATUS_TOPIC,
         JSON.stringify({ status: 'online', timestamp: Date.now() }),
         { qos: 1, retain: true },
@@ -283,6 +368,20 @@ export function getMqttClient(): MqttClient {
     // readings; both must still refresh last_seen and be tagged with their
     // direction so the bridge can route export readings to credit tracking.
     client.on('message', (topic, payload) => {
+      // Issue #1302: handle healthcheck PONG responses to track broker health.
+      if (topic === HEALTHCHECK_RESPONSE_TOPIC) {
+        try {
+          const pong = JSON.parse(payload.toString());
+          if (pong?.type === 'pong' && pong?.id && pendingPingId && pong.id === pendingPingId) {
+            pendingPingId = null;
+            lastPingAt = null;
+            brokerHealthy = true;
+          }
+        } catch {
+          // Ignore malformed healthcheck responses.
+        }
+        return;
+      }
       // Issue #1310: per-meter rate limit. Drop floods before any other work and
       // alert on the meter's alerts topic once per violating window.
       const limitedMeterId = meterIdFromInboundTopic(topic);
@@ -365,8 +464,10 @@ export function getMqttClient(): MqttClient {
 
     client.on('disconnect', () => {
       connected = false;
+      brokerHealthy = false;
+      stopHealthcheckProbe();
       logger.info('MQTT client disconnected from broker');
-      client?.publish(
+      publishBuffered(
         BRIDGE_STATUS_TOPIC,
         JSON.stringify({ status: 'offline', timestamp: Date.now() }),
         { qos: 1, retain: true },
@@ -386,6 +487,8 @@ export function getMqttClient(): MqttClient {
 
     client.on('close', () => {
       connected = false;
+      brokerHealthy = false;
+      stopHealthcheckProbe();
       logger.warn('MQTT connection closed, attempting reconnect with exponential backoff');
       // Issue #1042: notify threat detection of connection churn.
       emitThreatEvent({ kind: 'close', timestamp: Date.now() });
@@ -405,6 +508,8 @@ export function getMqttClient(): MqttClient {
 
     client.on('offline', () => {
       connected = false;
+      brokerHealthy = false;
+      stopHealthcheckProbe();
       logger.warn('MQTT client went offline');
     });
   }
@@ -429,7 +534,7 @@ export async function publishCircuitControl(
   });
 
   return new Promise((resolve, reject) => {
-    mqtt.publish(topic, payload, { qos: 1 }, (err) => {
+    publishBuffered(topic, payload, { qos: 1 }, (err) => {
       if (err) {
         logger.error('Failed to publish circuit command over MQTT', { meterId, circuitId, state, err });
         return reject(err);
