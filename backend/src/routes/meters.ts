@@ -42,6 +42,7 @@ import { getEdgeStatus } from "../lib/edgeComputing.js";
 import { getTamperHistory } from "../lib/tamperDetection.js";
 import { decodeMeterEventCursor, getMeterEvents, recordMeterEventSafely } from "../lib/meterEvents.js";
 import { filterMeters, paginateMeters, parseMeterPagination, buildMeterListPage } from "../lib/meterList.js";
+import { streamUsageCsv, streamUsageXlsx } from "../lib/usageExport.js";
 import { batchDeactivateMeters, MAX_BATCH_SIZE } from "../lib/batchDeactivate.js";
 import {
   calculateCoOwnerBalance,
@@ -1282,6 +1283,26 @@ export function createMeterRouter(stellar: StellarService) {
       res.status(500).json({ error: err.message, code: "INTERNAL_ERROR" });
     }
   });
+
+  /** GET /api/meters/:id/usage/export?format=csv|xlsx&from=&to= — streamed usage export */
+  meterRouter.get(
+    "/:id/usage/export",
+    asyncHandler(async (req, res) => {
+      const format = String(req.query.format ?? "csv").toLowerCase();
+      if (format !== "csv" && format !== "xlsx") {
+        return res.status(400).json({ error: "format must be 'csv' or 'xlsx'", code: "VALIDATION_ERROR" });
+      }
+      const from = typeof req.query.from === "string" && req.query.from ? req.query.from : undefined;
+      const to = typeof req.query.to === "string" && req.query.to ? req.query.to : undefined;
+      const meterId = req.params.id;
+
+      if (format === "xlsx") {
+        await streamUsageXlsx(meterId, res, from, to);
+        return;
+      }
+      streamUsageCsv(meterId, res, from, to);
+    }),
+  );
 
   /** GET /api/meters/:id/events — structured cursor timeline, with legacy page/days compatibility */
   meterRouter.get("/:id/events", asyncHandler(async (req, res) => {
