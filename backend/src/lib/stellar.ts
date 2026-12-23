@@ -306,7 +306,6 @@ export class StellarService {
       );
     }
   }
-  }
 
   /**
    * #1067 — Register a PQC public key for an ed25519 account. Called at
@@ -416,6 +415,7 @@ export class StellarService {
     return tracer.startActiveSpan(`stellar.invoke ${method}`, async (span) => {
       span.setAttribute("stellar.method", method);
       span.setAttribute("stellar.op", "invoke");
+      span.setAttribute("trace.origin_id", span.spanContext().traceId); // #1386: join the sender's trace in Jaeger
       try {
         const result = await withRpcBreaker(async () => {
           const account = await this.server.getAccount(this.adminKeypair.publicKey());
@@ -483,6 +483,7 @@ export class StellarService {
     return tracer.startActiveSpan(`stellar.query ${method}`, async (span) => {
       span.setAttribute("stellar.method", method);
       span.setAttribute("stellar.op", "query");
+      span.setAttribute("trace.origin_id", span.spanContext().traceId); // #1386: join the sender's trace in Jaeger
       try {
         const retval = await withRpcBreaker(async () => {
           const account = await this.server.getAccount(this.adminKeypair.publicKey());
