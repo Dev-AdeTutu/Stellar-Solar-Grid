@@ -107,6 +107,7 @@ import { setRelaySender, startSmartHomeScheduler } from "./lib/smartHome.js";
 import { startHealthMonitor } from "./lib/meterHealth.js";
 import { startResilienceMonitor } from "./lib/gridResilience.js";
 import { gridResilienceRouter } from "./routes/gridResilience.js";
+import { microgridRouter } from "./routes/microgrid.js";
 import { privacyRouter } from "./routes/privacy.js";
 import { sendRelayCommand, startIoTBridge, stopIoTBridge } from "./iot/bridge.js";
 import { isMqttConnected, isMqttBrokerHealthy } from "./iot/mqttClient.js";
@@ -452,6 +453,8 @@ startAutoCompoundKeeper(stellarService, getStakerInfo);
 // #941: grid resilience scoring
 app.use("/api/grid", gridResilienceRouter);
 app.use("/api/grid-services", gridServicesRouter);
+// #932: microgrid management
+app.use("/api/microgrids", microgridRouter);
 startResilienceMonitor();
 // #939: energy data privacy controls
 app.use("/api/privacy", writeLimiter, privacyRouter);

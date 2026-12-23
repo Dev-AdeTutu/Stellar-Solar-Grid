@@ -96,6 +96,207 @@ export type DiagnosticCommand = (typeof DIAGNOSTIC_COMMANDS)[number];
 let mqttClient: mqtt.MqttClient | null = null;
 export function getMqttClient() { return mqttClient; }
 
+// ── Issue #1287: MQTT broker health detection ────────────────────────────────
+// A periodic PING/PONG probe on a dedicated topic detects a broker that is
+// still TCP-connected but no longer responsive. When no PONG arrives within
+// MQTT_PROBE_TIMEOUT_MS the broker is marked unresponsive, the client is
+// reconnected with exponential back-off (1s, 2s, 4s … capped at 60s) and
+// outbound payloads are buffered in memory (up to MQTT_BUFFER_MAX) and
+// replayed once the broker answers again.
+const HEALTHCHECK_TOPIC = "solargrid/system/healthcheck";
+const MQTT_PROBE_INTERVAL_MS = Math.max(100, Number(process.env.MQTT_PROBE_INTERVAL_MS ?? 15_000));
+const MQTT_PROBE_TIMEOUT_MS = Math.max(50, Number(process.env.MQTT_PROBE_TIMEOUT_MS ?? 5_000));
+const MQTT_BUFFER_MAX = Math.max(1, Math.trunc(Number(process.env.MQTT_BUFFER_MAX ?? 1_000)));
+const MQTT_RECONNECT_BASE_MS = 1_000;
+const MQTT_RECONNECT_MAX_MS = 60_000;
+
+export interface MqttBrokerHealth {
+  status: "connected" | "unresponsive" | "disconnected";
+  responsive: boolean;
+  connected: boolean;
+  lastPongAt: number | null;
+  lastProbeAt: number | null;
+  consecutiveFailures: number;
+  reconnectAttempts: number;
+  nextReconnectDelayMs: number | null;
+  bufferedPayloads: number;
+  bufferMax: number;
+  probeIntervalMs: number;
+  probeTimeoutMs: number;
+}
+
+interface BufferedPayload {
+  topic: string;
+  payload: string;
+  options: mqtt.IClientPublishOptions;
+}
+
+let brokerResponsive = false;
+let lastPongAt: number | null = null;
+let lastProbeAt: number | null = null;
+let consecutiveProbeFailures = 0;
+let brokerReconnectAttempts = 0;
+let nextReconnectDelayMs: number | null = null;
+let probeIntervalHandle: ReturnType<typeof setInterval> | null = null;
+let probeTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+let reconnectHandle: ReturnType<typeof setTimeout> | null = null;
+let probeSeq = 0;
+const bufferedPayloads: BufferedPayload[] = [];
+
+/** Snapshot of MQTT broker health, surfaced in GET /health. */
+export function getMqttBrokerHealth(): MqttBrokerHealth {
+  const isConnected = Boolean(mqttClient?.connected);
+  return {
+    status: !isConnected ? "disconnected" : brokerResponsive ? "connected" : "unresponsive",
+    responsive: brokerResponsive,
+    connected: isConnected,
+    lastPongAt,
+    lastProbeAt,
+    consecutiveFailures: consecutiveProbeFailures,
+    reconnectAttempts: brokerReconnectAttempts,
+    nextReconnectDelayMs,
+    bufferedPayloads: bufferedPayloads.length,
+    bufferMax: MQTT_BUFFER_MAX,
+    probeIntervalMs: MQTT_PROBE_INTERVAL_MS,
+    probeTimeoutMs: MQTT_PROBE_TIMEOUT_MS,
+  };
+}
+
+function clearProbeTimers(): void {
+  if (probeIntervalHandle !== null) {
+    clearInterval(probeIntervalHandle);
+    probeIntervalHandle = null;
+  }
+  if (probeTimeoutHandle !== null) {
+    clearTimeout(probeTimeoutHandle);
+    probeTimeoutHandle = null;
+  }
+  if (reconnectHandle !== null) {
+    clearTimeout(reconnectHandle);
+    reconnectHandle = null;
+  }
+}
+
+function nextBackoffDelay(): number {
+  const delay = Math.min(MQTT_RECONNECT_BASE_MS * 2 ** brokerReconnectAttempts, MQTT_RECONNECT_MAX_MS);
+  brokerReconnectAttempts++;
+  nextReconnectDelayMs = delay;
+  return delay;
+}
+
+function replayBufferedPayloads(): void {
+  if (!mqttClient || bufferedPayloads.length === 0) return;
+  const queued = bufferedPayloads.splice(0, bufferedPayloads.length);
+  logger.info("Replaying buffered MQTT payloads after reconnect", { count: queued.length });
+  for (const item of queued) {
+    mqttClient.publish(item.topic, item.payload, item.options, (err) => {
+      if (err) logger.error("Failed to replay buffered MQTT payload", { topic: item.topic, err });
+    });
+  }
+}
+
+function markBrokerUnresponsive(reason: string): void {
+  if (!brokerResponsive && reconnectHandle !== null) return;
+  brokerResponsive = false;
+  consecutiveProbeFailures++;
+  logger.warn("MQTT broker unresponsive; scheduling reconnect with exponential back-off", {
+    reason,
+    consecutiveFailures: consecutiveProbeFailures,
+  });
+  if (probeTimeoutHandle !== null) {
+    clearTimeout(probeTimeoutHandle);
+    probeTimeoutHandle = null;
+  }
+  if (reconnectHandle !== null) return;
+  const delay = nextBackoffDelay();
+  reconnectHandle = setTimeout(() => {
+    reconnectHandle = null;
+    if (!mqttClient) return;
+    logger.info("Reconnecting to MQTT broker after unresponsiveness", {
+      attempt: brokerReconnectAttempts,
+      delayMs: delay,
+    });
+    try {
+      mqttClient.reconnect();
+    } catch (err) {
+      logger.error("MQTT reconnect attempt failed", { err });
+      markBrokerUnresponsive("reconnect_failed");
+    }
+  }, delay);
+  reconnectHandle.unref?.();
+}
+
+function sendHealthcheckProbe(): void {
+  if (!mqttClient || !mqttClient.connected) return;
+  lastProbeAt = Date.now();
+  const seq = ++probeSeq;
+  mqttClient.publish(
+    HEALTHCHECK_TOPIC,
+    JSON.stringify({ type: "PING", seq, timestamp: lastProbeAt }),
+    { qos: 0 },
+    (err) => {
+      if (err) logger.warn("Failed to publish MQTT healthcheck PING", { err });
+    },
+  );
+  if (probeTimeoutHandle !== null) clearTimeout(probeTimeoutHandle);
+  probeTimeoutHandle = setTimeout(() => {
+    probeTimeoutHandle = null;
+    markBrokerUnresponsive(`no_pong_within_${MQTT_PROBE_TIMEOUT_MS}ms`);
+  }, MQTT_PROBE_TIMEOUT_MS);
+  probeTimeoutHandle.unref?.();
+}
+
+function handleHealthcheckMessage(payload: Buffer): void {
+  try {
+    const data = JSON.parse(payload.toString());
+    if (data?.type !== "PONG") return;
+  } catch {
+    return;
+  }
+  lastPongAt = Date.now();
+  consecutiveProbeFailures = 0;
+  brokerReconnectAttempts = 0;
+  nextReconnectDelayMs = null;
+  if (probeTimeoutHandle !== null) {
+    clearTimeout(probeTimeoutHandle);
+    probeTimeoutHandle = null;
+  }
+  if (!brokerResponsive) {
+    brokerResponsive = true;
+    logger.info("MQTT broker responded to healthcheck PONG", { lastPongAt });
+  }
+  replayBufferedPayloads();
+}
+
+function startBrokerHealthProbe(): void {
+  clearProbeTimers();
+  probeIntervalHandle = setInterval(sendHealthcheckProbe, MQTT_PROBE_INTERVAL_MS);
+  probeIntervalHandle.unref?.();
+}
+
+/**
+ * Publish a payload, buffering it in memory while the broker is unresponsive
+ * or disconnected. Buffered payloads are replayed on the next PONG.
+ */
+export function publishWithBuffer(
+  topic: string,
+  payload: string,
+  options: mqtt.IClientPublishOptions = { qos: 1 },
+): boolean {
+  if (mqttClient?.connected && brokerResponsive) {
+    mqttClient.publish(topic, payload, options, (err) => {
+      if (err) logger.error("Failed to publish MQTT payload", { topic, err });
+    });
+    return true;
+  }
+  if (bufferedPayloads.length >= MQTT_BUFFER_MAX) {
+    logger.warn("MQTT buffer full; dropping payload", { topic, bufferMax: MQTT_BUFFER_MAX });
+    return false;
+  }
+  bufferedPayloads.push({ topic, payload, options });
+  return true;
+}
+
 /**
  * Issue #904: user-initiated relay control (voice assistants / energy
  * routines). Publishes to the same control topic as contract-driven ON/OFF,
@@ -106,13 +307,11 @@ export function sendRelayCommand(meterId: string, command: "ON" | "OFF", source:
   if (!mqttClient?.connected) return false;
   const topic = `solargrid/meters/${meterId}/control`;
   logger.info({ event: "relay_command", meterId, command, topic, source }, "Sending user relay command");
-  mqttClient.publish(
+  return publishWithBuffer(
     topic,
     JSON.stringify({ cmd: command, source, timestamp: new Date().toISOString() }),
     { qos: 1 },
-    (err) => { if (err) logger.error({ meterId, err }, `Failed to publish ${command} command`); },
   );
-  return true;
 }
 setFrequencyRelaySender(sendRelayCommand);
 
@@ -129,13 +328,11 @@ export function sendDiagnosticCommand(meterId: string, command: DiagnosticComman
     { event: "diagnostic_command", meterId, command, topic, requestId },
     "Sending remote diagnostic command",
   );
-  mqttClient.publish(
+  return publishWithBuffer(
     topic,
     JSON.stringify({ cmd: command, requestId, timestamp: new Date().toISOString() }),
     { qos: 1 },
-    (err) => { if (err) logger.error({ meterId, command, err }, "Failed to publish diagnostic command"); },
   );
-  return true;
 }
 
 /**

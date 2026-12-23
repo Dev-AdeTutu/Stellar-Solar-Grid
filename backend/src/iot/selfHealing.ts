@@ -16,6 +16,7 @@
 
 import { logger } from '../lib/logger.js';
 import { getMqttClient, isMqttConnected } from './mqttClient.js';
+import { publishBridgeRestart } from './mqttClient.js';
 import { recordAuditEvent } from '../lib/audit.js';
 import { recordMeterEventSafely } from '../lib/meterEvents.js';
 import { getIoTBridgeHeartbeatLastSeen, isIoTBridgeStarted, restartIoTBridge } from './bridge.js';
@@ -262,6 +263,14 @@ async function handleFailedHealthCheck(check: HealthCheck): Promise<void> {
     await escalateToTechnician(check, attempts);
     return;
   }
+
+  // Issue #1286: escalate to on-call after MAX_RESTART_RETRIES failed restarts
+  // within the rolling window.
+  if (check.name === 'bridge_heartbeat' && attempts >= MAX_AUTO_RECOVERY_ATTEMPTS) {
+    await escalateToTechnician(check, attempts);
+    return;
+  }
+
 
   // Attempt recovery based on check type
   const action = await attemptRecovery(check);

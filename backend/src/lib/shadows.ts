@@ -14,6 +14,10 @@ import { auditLog } from "./audit.js";
 import { getMqttClient } from "../iot/mqttClient.js";
 import { recordMeterEventSafely } from "./meterEvents.js";
 import { logger } from "./logger.js";
+import { auditLog } from "./audit.js";
+import { publishRecoveryResult } from "../iot/mqttClient.js";
+import { contractQuery } from "./stellar.js";
+import * as StellarSdk from "@stellar/stellar-sdk";
 
 export type ShadowState = Record<string, unknown>;
 /** Per-request strategies (?strategy=) from #1081. */
@@ -165,6 +169,89 @@ export function getShadow(meterId: string): Shadow {
     return clean;
   }
   return s;
+}
+
+/** #1288: structural integrity check run on every shadow read. */
+export function validateShadowIntegrity(s: Shadow): string | null {
+  if (!s || typeof s !== "object") return "shadow is not an object";
+  if (typeof s.meterId !== "string" || !s.meterId) return "meterId missing";
+  if (!s.desired || typeof s.desired !== "object" || Array.isArray(s.desired)) return "desired state corrupted";
+  if (!s.reported || typeof s.reported !== "object" || Array.isArray(s.reported)) return "reported state corrupted";
+  if (!s.desiredMeta || typeof s.desiredMeta !== "object") return "desiredMeta corrupted";
+  if (!s.reportedMeta || typeof s.reportedMeta !== "object") return "reportedMeta corrupted";
+  if (typeof s.version !== "number" || !Number.isFinite(s.version) || s.version < 0) return "version corrupted";
+  if (typeof s.online !== "boolean") return "online flag corrupted";
+  if (s.lastSeenAt !== null && typeof s.lastSeenAt !== "string") return "lastSeenAt corrupted";
+  return null;
+}
+
+function snapshot(s: Shadow): Shadow {
+  return JSON.parse(JSON.stringify(s)) as Shadow;
+}
+
+/**
+ * #1288: rebuild a corrupted shadow from last known on-chain state
+ * (get_usage + check_access), publish a recovery command and audit it.
+ */
+export async function recoverShadow(meterId: string, reason: string): Promise<Shadow> {
+  const before = shadows.has(meterId) ? snapshot(shadows.get(meterId) as Shadow) : null;
+  let usage: unknown = null;
+  let active: unknown = null;
+  try {
+    const usageResult = await contractQuery("get_usage", [StellarSdk.nativeToScVal(meterId, { type: "symbol" })]);
+    usage = StellarSdk.scValToNative(usageResult);
+  } catch (err) {
+    logger.warn("Shadow recovery: get_usage failed", { meterId, err });
+  }
+  try {
+    const accessResult = await contractQuery("check_access", [StellarSdk.nativeToScVal(meterId, { type: "symbol" })]);
+    active = StellarSdk.scValToNative(accessResult);
+  } catch (err) {
+    logger.warn("Shadow recovery: check_access failed", { meterId, err });
+  }
+
+  const now = Date.now();
+  const at = new Date(now).toISOString();
+  const fresh: Shadow = {
+    meterId,
+    desired: {},
+    reported: { onChainUsage: usage, active },
+    desiredMeta: {},
+    reportedMeta: { onChainUsage: { updatedAt: now }, active: { updatedAt: now } },
+    version: 0,
+    online: false,
+    lastSeenAt: null,
+  };
+  shadows.set(meterId, fresh);
+  history.delete(meterId);
+  log(meterId, { at, source: "sync", changes: fresh.reported, note: `self-heal recovery: ${reason}` });
+
+  publishRecoveryResult(meterId, { meterId, recoveredAt: at, reason, usage, active });
+  auditLog({
+    timestamp: at,
+    method: "SYSTEM",
+    path: `shadow/recovery/${meterId}`,
+    params: { meterId, reason, before, after: snapshot(fresh) },
+    ip: "internal",
+    keyHint: "self-heal",
+  });
+  recordMeterEventSafely({
+    meterId,
+    eventType: "shadow_recovery",
+    dedupeKey: `shadow-recovery:${meterId}:${at}`,
+    createdAt: at,
+    payload: { reason, before, after: snapshot(fresh) },
+  });
+  return fresh;
+}
+
+/** #1288: read a shadow, validating integrity and self-healing on corruption. */
+export async function readShadow(meterId: string): Promise<Shadow> {
+  const s = getShadow(meterId);
+  const problem = validateShadowIntegrity(s);
+  if (!problem) return s;
+  logger.warn("Corrupted meter shadow detected; recovering", { meterId, problem });
+  return recoverShadow(meterId, problem);
 }
 
 function log(meterId: string, entry: Omit<ShadowHistoryEntry, "version">): void {
