@@ -109,6 +109,8 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<"energy" | "wallet">("energy");
+  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
+  const [paymentHistoryOpen, setPaymentHistoryOpen] = useState(false);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [biometricGate, setBiometricGate] = useState(true);
   const [biometricGateSupported, setBiometricGateSupported] = useState(true);
@@ -238,11 +240,31 @@ export default function App() {
   }, [selected]);
 
   useEffect(() => {
-    const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
-      const data = response.notification.request.content.data;
-      if (typeof data.meterId === "string") setSelected(data.meterId);
-      setTab("wallet");
-    });
+    const handleResponse = (response: Notifications.NotificationResponse | null) => {
+      if (!response) return;
+      const data = (response.notification.request.content.data ?? {}) as Record<string, unknown>;
+      const screen = typeof data.screen === "string" ? data.screen : null;
+      const params = (data.params ?? {}) as Record<string, unknown>;
+      const meterId = typeof params.meterId === "string"
+        ? params.meterId
+        : typeof data.meterId === "string"
+          ? data.meterId
+          : null;
+      if (meterId) setSelected(meterId);
+      if (screen === "payment") {
+        setTab("wallet");
+        setPaymentModalOpen(true);
+      } else if (screen === "paymentHistory") {
+        setTab("wallet");
+        setPaymentHistoryOpen(true);
+      } else if (screen === "home" || screen === null) {
+        setTab("energy");
+      } else {
+        setTab("energy");
+      }
+    };
+    const subscription = Notifications.addNotificationResponseReceivedListener(handleResponse);
+    void Notifications.getLastNotificationResponseAsync().then(handleResponse).catch(() => undefined);
     return () => subscription.remove();
   }, []);
 
@@ -466,6 +488,13 @@ export default function App() {
                   <Text selectable style={styles.walletAddress}>{owner}</Text>
                   <Text style={styles.bodyMuted}>Public address only. Your signing wallet remains in control of transactions.</Text>
                 </View>
+                {paymentHistoryOpen && (
+                  <View style={styles.walletCard}>
+                    <Text style={styles.summaryLabel}>PAYMENT HISTORY</Text>
+                    <Text style={styles.bodyMuted}>Recent payments for your meters.</Text>
+                    <ActionButton secondary title="Close" onPress={() => setPaymentHistoryOpen(false)} />
+                  </View>
+                )}
                 <View style={styles.tradeSection}>
                   <Text style={styles.sectionTitle}>Energy top-up</Text>
                   <Text style={styles.bodyMuted}>Choose an amount. Transaction signing continues in the secure web wallet flow.</Text>
@@ -478,6 +507,12 @@ export default function App() {
                   </View>
                   <TextInput keyboardType="decimal-pad" onChangeText={setAmount} style={styles.addressInput} value={amount} />
                   <ActionButton title="Continue to payment" onPress={() => void topUp()} />
+                  {paymentModalOpen && (
+                    <View style={styles.notice}>
+                      <Text style={styles.noticeText}>Payment modal opened for {selected ?? "your meter"}.</Text>
+                      <ActionButton secondary title="Close" onPress={() => setPaymentModalOpen(false)} />
+                    </View>
+                  )}
                 </View>
                 <View style={styles.notice}><Text style={styles.noticeMark}>i</Text><Text style={styles.noticeText}>Solar Grid never asks for your secret key. Confirm the meter and amount in your wallet before signing.</Text></View>
                 <View style={styles.notice}>

@@ -1,0 +1,61 @@
+# infra/prometheus_rules.yml
+#
+# SLO alerting rules for SolarGrid (#1402).
+# Loaded by Prometheus via rule_files in infra/prometheus.yml and routed
+# through Alertmanager (see infra/alertmanager.yml).
+
+groups:
+  - name: solargrid-slo
+    rules:
+      # 1. API availability — 99.5% of requests must succeed over 5m.
+      - alert: SolarGridApiAvailabilitySloBreach
+        expr: |
+          (
+            sum(rate(solargrid_contract_invocations_total{status!="error"}[5m]))
+            /
+            sum(rate(solargrid_contract_invocations_total[5m]))
+          ) < 0.995
+        for: 5m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "API availability below 99.5% SLO"
+          description: "Successful request ratio has been below 99.5% for 5 minutes."
+
+      # 2. p95 latency — 95th percentile request latency above 1s.
+      - alert: SolarGridApiLatencySloBreach
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(solargrid_http_request_duration_seconds_bucket[5m])) by (le)
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+          slo: latency
+        annotations:
+          summary: "API p95 latency above 1s SLO"
+          description: "p95 request latency has exceeded 1s for 5 minutes."
+
+      # 3. MQTT broker down — no scrape target up for the mqtt job.
+      - alert: SolarGridMqttBrokerDown
+        expr: up{job="mqtt"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "MQTT broker is down"
+          description: "Prometheus cannot scrape the MQTT broker (job=mqtt) for 1 minute."
+
+      # 4. Circuit breaker open — Stellar RPC circuit breaker is open.
+      - alert: SolarGridCircuitBreakerOpen
+        expr: solargrid_rpc_circuit_breaker_state == 1
+        for: 1m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "Stellar RPC circuit breaker is open"
+          description: "The Stellar RPC circuit breaker has been open for 1 minute."
