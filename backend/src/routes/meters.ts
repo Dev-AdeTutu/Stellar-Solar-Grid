@@ -2,6 +2,7 @@ import { Router } from "express";
 import { publishFleetEvent } from "../lib/fleetEvents.js";
 import { touchMeterActivity } from "../lib/meterHealth.js";
 import { resolveMeterLocation, saveMeterLocation, LocationError } from "../lib/meterGeo.js";
+import { setGeofence, getGeofenceStatus, geofenceRadiusMeters } from "../lib/geofencing.js";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { z } from "zod";
 import { StellarService, server } from "../lib/stellar.js";
@@ -1440,6 +1441,13 @@ export function createMeterRouter(stellar: StellarService) {
       publishFleetEvent("meter_registered", meter_id, `Meter ${meter_id} registered to ${owner}`);
       if (location) {
         saveMeterLocation(meter_id, location);
+        // #1374: remember the registered coordinates as the meter's geofence.
+        setGeofence({
+          meterId: meter_id,
+          latitude: location.lat,
+          longitude: location.lng,
+          radiusMeters: geofenceRadiusMeters(),
+        });
         return res.json({ hash, location: { country: location.country, region: location.region } });
       }
       res.json({ hash });
