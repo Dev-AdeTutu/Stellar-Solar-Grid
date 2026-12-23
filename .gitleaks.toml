@@ -1,0 +1,53 @@
+# Gitleaks configuration for Stellar Solar Grid.
+# Extends the default ruleset and adds project-specific secret types.
+
+title = "Stellar Solar Grid gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "stellar-secret-key"
+description = "Stellar secret key (S... base32 seed)"
+regex = '''\bS[A-Z2-7]{55}\b'''
+keywords = ["S"]
+tags = ["stellar", "secret"]
+
+[[rules]]
+id = "evm-private-key"
+description = "EVM private key (0x-prefixed 32-byte hex)"
+regex = '''\b0x[a-fA-F0-9]{64}\b'''
+keywords = ["0x"]
+tags = ["evm", "private-key"]
+
+[[rules]]
+id = "admin-api-key"
+description = "Hardcoded admin API key assignment"
+regex = '''(?i)(ADMIN_API_KEY|ADMIN_SECRET_KEY|TELECOM_WEBHOOK_SECRET|PAYMENT_WEBHOOK_SECRET|EMAIL_PREFERENCES_SECRET)\s*[:=]\s*["']?([A-Za-z0-9_\-]{16,})["']?'''
+keywords = ["ADMIN_API_KEY", "ADMIN_SECRET_KEY", "WEBHOOK_SECRET", "EMAIL_PREFERENCES_SECRET"]
+tags = ["api-key", "secret"]
+
+[[rules]]
+id = "jwt-token"
+description = "JSON Web Token"
+regex = '''\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b'''
+keywords = ["eyJ"]
+tags = ["jwt", "token"]
+
+[allowlist]
+description = "Example env files and placeholder values"
+paths = [
+  '''(^|/)\.env\.example$''',
+  '''(^|/)\.env\.sample$''',
+  '''(^|/)\.env\.template$''',
+  '''(^|/)\.gitleaks\.toml$''',
+  '''(^|/)docs/''',
+  '''(^|/)\.agents/''',
+  '''(^|/)\.github/workflows/security-scan\.yml$''',
+  '''(^|/)\.githooks/''',
+]
+regexes = [
+  '''YOUR_[A-Z0-9_]+_HERE''',
+  '''change-me-in-production''',
+  '''your-webhook-signing-secret''',
+]
